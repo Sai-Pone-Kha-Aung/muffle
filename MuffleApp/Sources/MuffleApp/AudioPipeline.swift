@@ -1,0 +1,656 @@
+import Accelerate
+import AudioToolbox
+import CDeepFilter
+import CoreAudio
+import Foundation
+import os
+
+enum AudioPipelineError: LocalizedError {
+    case denoiserInitFailed
+    case sharedMemoryUnavailable
+    case audioUnitCreateFailed(String, OSStatus)
+    case audioUnitConfigFailed(String, OSStatus)
+    case audioUnitStartFailed(String, OSStatus)
+
+    var errorDescription: String? {
+        switch self {
+        case .denoiserInitFailed:
+            return "Failed to initialize DeepFilterNet model."
+        case .sharedMemoryUnavailable:
+            return "Could not open shared memory channel for Muffle.driver."
+        case let .audioUnitCreateFailed(name, status):
+            return "Failed to create \(name) AudioUnit (OSStatus \(status))."
+        case let .audioUnitConfigFailed(step, status):
+            return "Core Audio configuration failed at \(step) (OSStatus \(status))."
+        case let .audioUnitStartFailed(name, status):
+            return "Failed to start \(name) AudioUnit (OSStatus \(status))."
+        }
+    }
+}
+
+enum PipelineOutputTarget {
+    /// Native mode: write denoised 48 kHz mono Float32 directly into Muffle.driver shared memory.
+    case sharedMemory(OpaquePointer)
+    /// Fallback mode: route denoised audio to a Core Audio output device.
+    case audioDevice(deviceID: AudioDeviceID, channels: Int)
+}
+
+struct AudioMetrics {
+    var inputRMS: Float = 0
+    var outputRMS: Float = 0
+    var estimatedSNR: Float = 0
+    var noiseRemovedDB: Float = 0
+    var latencyMs: Double = 0
+}
+
+private struct PipelineConfig {
+    var noiseCancellationEnabled: Bool = true
+    var attenuationLimitDB: Float = 100.0
+    var vadGateEnabled: Bool = true
+    var vadThresholdDB: Float = -5.0
+    var agcEnabled: Bool = false
+    var agcTargetDB: Float = -18.0
+}
+
+final class AudioPipeline {
+    private static let sampleRate: Double = 48_000.0
+    private static let maxFramesPerSlice: UInt32 = 4096
+    private static let ringCapacity: Int = 16_384 // ~340 ms headroom at 48 kHz
+
+    private var inputUnit: AudioUnit?
+    private var outputUnit: AudioUnit?
+    private var denoiser: OpaquePointer?
+    private var frameSize: Int = 480
+    private var outputChannels: Int = 2
+
+    private var inputRing: OpaquePointer?
+    private var outputRing: OpaquePointer?
+    private var sharedMemory: OpaquePointer?
+
+    // Active device health listeners (sample-rate change / device disconnect recovery)
+    private var monitoredInputDeviceID: AudioDeviceID?
+    private var deviceHealthListenerBlock: AudioObjectPropertyListenerBlock?
+    var onDeviceInterrupted: (() -> Void)?
+
+    // Pre-allocated scratch buffers (no RT allocations)
+    private var inputScratch: UnsafeMutablePointer<Float>
+    private let inputScratchCapacity: Int = Int(AudioPipeline.maxFramesPerSlice)
+
+    private var outputScratch: UnsafeMutablePointer<Float>
+    private let outputScratchCapacity: Int = Int(AudioPipeline.maxFramesPerSlice)
+
+    private let inputSemaphore = DispatchSemaphore(value: 0)
+    private var workerThread: Thread?
+    private let isRunningLock = OSAllocatedUnfairLock(initialState: false)
+    private let configLock = OSAllocatedUnfairLock(initialState: PipelineConfig())
+    private let metricsLock = OSAllocatedUnfairLock(initialState: AudioMetrics())
+
+    var isRunning: Bool {
+        isRunningLock.withLock { $0 }
+    }
+
+    var noiseCancellationEnabled: Bool {
+        get { configLock.withLock { $0.noiseCancellationEnabled } }
+        set { configLock.withLock { $0.noiseCancellationEnabled = newValue } }
+    }
+
+    var attenuationLimitDB: Float {
+        get { configLock.withLock { $0.attenuationLimitDB } }
+        set { configLock.withLock { $0.attenuationLimitDB = max(0, min(100, newValue)) } }
+    }
+
+    var vadGateEnabled: Bool {
+        get { configLock.withLock { $0.vadGateEnabled } }
+        set { configLock.withLock { $0.vadGateEnabled = newValue } }
+    }
+
+    var agcEnabled: Bool {
+        get { configLock.withLock { $0.agcEnabled } }
+        set { configLock.withLock { $0.agcEnabled = newValue } }
+    }
+
+    func currentMetrics() -> AudioMetrics {
+        metricsLock.withLock { $0 }
+    }
+
+    init() {
+        inputScratch = UnsafeMutablePointer<Float>.allocate(capacity: inputScratchCapacity)
+        inputScratch.initialize(repeating: 0, count: inputScratchCapacity)
+        outputScratch = UnsafeMutablePointer<Float>.allocate(capacity: outputScratchCapacity)
+        outputScratch.initialize(repeating: 0, count: outputScratchCapacity)
+    }
+
+    deinit {
+        stop()
+        inputScratch.deallocate()
+        outputScratch.deallocate()
+    }
+
+    /// Starts the mic denoising pipeline.
+    /// - Parameters:
+    ///   - inputDeviceID: Physical microphone device ID.
+    ///   - outputTarget: Shared memory (Muffle.driver) or fallback Core Audio device.
+    ///   - monitorOutput: Optional physical headphones/speakers for live "Test Mic" A/B monitoring.
+    func start(
+        inputDeviceID: AudioDeviceID,
+        outputTarget: PipelineOutputTarget,
+        monitorOutput: (deviceID: AudioDeviceID, channels: Int)? = nil,
+        postFilterBeta: Float = 0.02,
+        echoCancellationEnabled: Bool = false
+    ) throws {
+        stop()
+
+        let cfg = configLock.withLock { $0 }
+        guard let df = mf_df_create_with_pf(cfg.attenuationLimitDB, postFilterBeta) else {
+            throw AudioPipelineError.denoiserInitFailed
+        }
+        mf_df_set_vad_gate(df, cfg.vadGateEnabled, cfg.vadThresholdDB)
+        mf_df_set_agc(df, cfg.agcEnabled, cfg.agcTargetDB)
+        denoiser = df
+        frameSize = Int(mf_df_frame_size(df))
+
+        inputRing = mf_ring_create(Self.ringCapacity)
+
+        do {
+            try setupInputUnit(deviceID: inputDeviceID, useVoiceProcessingAEC: echoCancellationEnabled)
+            installDeviceHealthListeners(deviceID: inputDeviceID)
+
+            switch outputTarget {
+            case let .sharedMemory(shm):
+                sharedMemory = shm
+                mf_shm_reset_ring(shm)
+                mf_shm_update_heartbeat(shm, mf_shm_now_ns())
+                mf_shm_set_app_active(shm, true)
+
+                if let mon = monitorOutput {
+                    outputChannels = max(1, min(2, mon.channels))
+                    outputRing = mf_ring_create(Self.ringCapacity)
+                    try setupOutputUnit(deviceID: mon.deviceID, channels: outputChannels)
+                }
+
+            case let .audioDevice(deviceID, channels):
+                outputChannels = max(1, min(2, channels))
+                outputRing = mf_ring_create(Self.ringCapacity)
+                try setupOutputUnit(deviceID: deviceID, channels: outputChannels)
+            }
+        } catch {
+            stop()
+            throw error
+        }
+
+        isRunningLock.withLock { $0 = true }
+
+        let thread = Thread { [weak self] in
+            self?.processingLoop()
+        }
+        thread.name = "com.muffle.mic.deepfilternet"
+        thread.qualityOfService = .userInteractive
+        workerThread = thread
+        thread.start()
+
+        if let inUnit = inputUnit {
+            let status = AudioOutputUnitStart(inUnit)
+            if status != noErr {
+                stop()
+                throw AudioPipelineError.audioUnitStartFailed("Input", status)
+            }
+        }
+        if let outUnit = outputUnit {
+            let status = AudioOutputUnitStart(outUnit)
+            if status != noErr {
+                stop()
+                throw AudioPipelineError.audioUnitStartFailed("Output", status)
+            }
+        }
+    }
+
+    func stop() {
+        removeDeviceHealthListeners()
+        isRunningLock.withLock { $0 = false }
+        inputSemaphore.signal()
+
+        if let inUnit = inputUnit {
+            AudioOutputUnitStop(inUnit)
+            AudioUnitUninitialize(inUnit)
+            AudioComponentInstanceDispose(inUnit)
+            inputUnit = nil
+        }
+
+        if let outUnit = outputUnit {
+            AudioOutputUnitStop(outUnit)
+            AudioUnitUninitialize(outUnit)
+            AudioComponentInstanceDispose(outUnit)
+            outputUnit = nil
+        }
+
+        if let thread = workerThread {
+            let deadline = Date().addingTimeInterval(0.5)
+            while !thread.isFinished && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            workerThread = nil
+        }
+
+        if let shm = sharedMemory {
+            mf_shm_set_app_active(shm, false)
+            mf_shm_reset_ring(shm)
+            sharedMemory = nil
+        }
+
+        if let df = denoiser {
+            mf_df_destroy(df)
+            denoiser = nil
+        }
+
+        if let rb = inputRing {
+            mf_ring_destroy(rb)
+            inputRing = nil
+        }
+
+        if let rb = outputRing {
+            mf_ring_destroy(rb)
+            outputRing = nil
+        }
+
+        metricsLock.withLock { $0 = AudioMetrics() }
+    }
+
+    // MARK: - AUHAL Setup
+
+    private func createHALUnit(useVoiceProcessingAEC: Bool = false) throws -> AudioUnit {
+        let subType = useVoiceProcessingAEC ? kAudioUnitSubType_VoiceProcessingIO : kAudioUnitSubType_HALOutput
+        var desc = AudioComponentDescription(
+            componentType: kAudioUnitType_Output,
+            componentSubType: subType,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+        guard let component = AudioComponentFindNext(nil, &desc) else {
+            throw AudioPipelineError.audioUnitCreateFailed(useVoiceProcessingAEC ? "VoiceProcessingIO" : "AUHAL", -1)
+        }
+        var unit: AudioUnit?
+        let status = AudioComponentInstanceNew(component, &unit)
+        guard status == noErr, let created = unit else {
+            throw AudioPipelineError.audioUnitCreateFailed(useVoiceProcessingAEC ? "VoiceProcessingIO" : "AUHAL", status)
+        }
+        return created
+    }
+
+    private func makeFloatFormat(channels: UInt32) -> AudioStreamBasicDescription {
+        AudioStreamBasicDescription(
+            mSampleRate: Self.sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: channels,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+    }
+
+    private func setupInputUnit(deviceID: AudioDeviceID, useVoiceProcessingAEC: Bool) throws {
+        if useVoiceProcessingAEC {
+            do {
+                try configureInputUnit(deviceID: deviceID, useVoiceProcessingAEC: true)
+                return
+            } catch {
+                // Gracefully fall back to standard HALOutput if VoiceProcessingIO is unsupported on this device
+                if let failed = inputUnit {
+                    AudioUnitUninitialize(failed)
+                    AudioComponentInstanceDispose(failed)
+                    inputUnit = nil
+                }
+            }
+        }
+        try configureInputUnit(deviceID: deviceID, useVoiceProcessingAEC: false)
+    }
+
+    private func configureInputUnit(deviceID: AudioDeviceID, useVoiceProcessingAEC: Bool) throws {
+        let unit = try createHALUnit(useVoiceProcessingAEC: useVoiceProcessingAEC)
+        inputUnit = unit
+
+        var enableIO: UInt32 = 1
+        var disableIO: UInt32 = 0
+
+        try check(
+            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &enableIO, 4),
+            step: "Input EnableIO(bus 1)"
+        )
+        try check(
+            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &disableIO, 4),
+            step: "Input DisableIO(bus 0)"
+        )
+
+        var devID = deviceID
+        try check(
+            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &devID, UInt32(MemoryLayout<AudioDeviceID>.size)),
+            step: "Input CurrentDevice"
+        )
+
+        var maxFrames = Self.maxFramesPerSlice
+        try check(
+            AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, 4),
+            step: "Input MaxFramesPerSlice"
+        )
+
+        var format = makeFloatFormat(channels: 1)
+        try check(
+            AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &format, UInt32(MemoryLayout<AudioStreamBasicDescription>.size)),
+            step: "Input StreamFormat"
+        )
+
+        var callback = AURenderCallbackStruct(
+            inputProc: inputRenderCallback,
+            inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
+        )
+        try check(
+            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0, &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size)),
+            step: "Input Callback"
+        )
+
+        try check(AudioUnitInitialize(unit), step: "Input Initialize")
+    }
+
+    private func setupOutputUnit(deviceID: AudioDeviceID, channels: Int) throws {
+        let unit = try createHALUnit()
+        outputUnit = unit
+
+        var enableIO: UInt32 = 1
+        var disableIO: UInt32 = 0
+
+        try check(
+            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &enableIO, 4),
+            step: "Output EnableIO(bus 0)"
+        )
+        try check(
+            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &disableIO, 4),
+            step: "Output DisableIO(bus 1)"
+        )
+
+        var devID = deviceID
+        try check(
+            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &devID, UInt32(MemoryLayout<AudioDeviceID>.size)),
+            step: "Output CurrentDevice"
+        )
+
+        var maxFrames = Self.maxFramesPerSlice
+        try check(
+            AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, 4),
+            step: "Output MaxFramesPerSlice"
+        )
+
+        var format = makeFloatFormat(channels: UInt32(channels))
+        try check(
+            AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &format, UInt32(MemoryLayout<AudioStreamBasicDescription>.size)),
+            step: "Output StreamFormat"
+        )
+
+        var callback = AURenderCallbackStruct(
+            inputProc: outputRenderCallback,
+            inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
+        )
+        try check(
+            AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size)),
+            step: "Output RenderCallback"
+        )
+
+        try check(AudioUnitInitialize(unit), step: "Output Initialize")
+    }
+
+    private func check(_ status: OSStatus, step: String) throws {
+        if status != noErr {
+            throw AudioPipelineError.audioUnitConfigFailed(step, status)
+        }
+    }
+
+    // MARK: - Real-Time Callbacks
+
+    fileprivate func handleInput(
+        ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+        inTimeStamp: UnsafePointer<AudioTimeStamp>,
+        inBusNumber: UInt32,
+        inNumberFrames: UInt32
+    ) -> OSStatus {
+        guard let unit = inputUnit, let inRing = inputRing else { return noErr }
+        let frames = Int(inNumberFrames)
+        guard frames > 0, frames <= inputScratchCapacity else { return noErr }
+
+        var bufferList = AudioBufferList(
+            mNumberBuffers: 1,
+            mBuffers: AudioBuffer(
+                mNumberChannels: 1,
+                mDataByteSize: UInt32(frames * MemoryLayout<Float>.size),
+                mData: inputScratch
+            )
+        )
+
+        let status = AudioUnitRender(unit, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, &bufferList)
+        guard status == noErr else { return status }
+
+        _ = mf_ring_write(inRing, inputScratch, frames)
+
+        if mf_ring_available_read(inRing) >= frameSize {
+            inputSemaphore.signal()
+        }
+        return noErr
+    }
+
+    fileprivate func handleOutput(
+        inNumberFrames: UInt32,
+        ioData: UnsafeMutablePointer<AudioBufferList>?
+    ) -> OSStatus {
+        guard let ioData = ioData else { return noErr }
+        let frames = Int(inNumberFrames)
+        let buffers = UnsafeMutableAudioBufferListPointer(ioData)
+
+        guard frames > 0, frames <= outputScratchCapacity, let outRing = outputRing else {
+            for buf in buffers {
+                if let ptr = buf.mData {
+                    memset(ptr, 0, Int(buf.mDataByteSize))
+                }
+            }
+            return noErr
+        }
+
+        let readCount = mf_ring_read(outRing, outputScratch, frames)
+        if readCount < frames {
+            memset(outputScratch.advanced(by: readCount), 0, (frames - readCount) * MemoryLayout<Float>.size)
+        }
+
+        for buf in buffers {
+            guard let ptr = buf.mData else { continue }
+            memcpy(ptr, outputScratch, frames * MemoryLayout<Float>.size)
+        }
+
+        return noErr
+    }
+
+    // MARK: - DeepFilterNet Worker Thread
+
+    private func processingLoop() {
+        guard let inRing = inputRing, let df = denoiser else { return }
+        let shm = sharedMemory
+        let outRing = outputRing
+        let n = frameSize
+        var inFrame = [Float](repeating: 0, count: n)
+        var outFrame = [Float](repeating: 0, count: n)
+        let initCfg = configLock.withLock { $0 }
+        var lastAtten: Float = initCfg.attenuationLimitDB
+        var lastVad: Bool = initCfg.vadGateEnabled
+        var lastAgc: Bool = initCfg.agcEnabled
+
+        while isRunning {
+            _ = inputSemaphore.wait(timeout: .now() + .milliseconds(50))
+            if !isRunning { break }
+
+            while mf_ring_available_read(inRing) >= n && isRunning {
+                let got = inFrame.withUnsafeMutableBufferPointer { buf in
+                    mf_ring_read(inRing, buf.baseAddress, n)
+                }
+                if got < n { break }
+
+                let cfg = configLock.withLock { $0 }
+                if abs(cfg.attenuationLimitDB - lastAtten) > 0.25 {
+                    mf_df_set_atten_lim(df, cfg.attenuationLimitDB)
+                    lastAtten = cfg.attenuationLimitDB
+                }
+                if cfg.vadGateEnabled != lastVad {
+                    mf_df_set_vad_gate(df, cfg.vadGateEnabled, cfg.vadThresholdDB)
+                    lastVad = cfg.vadGateEnabled
+                }
+                if cfg.agcEnabled != lastAgc {
+                    mf_df_set_agc(df, cfg.agcEnabled, cfg.agcTargetDB)
+                    lastAgc = cfg.agcEnabled
+                }
+
+                let inRMS = computeRMS(inFrame)
+                let snr: Float
+
+                if cfg.noiseCancellationEnabled {
+                    snr = inFrame.withUnsafeBufferPointer { inBuf in
+                        outFrame.withUnsafeMutableBufferPointer { outBuf in
+                            mf_df_process(df, inBuf.baseAddress, outBuf.baseAddress)
+                        }
+                    }
+                } else {
+                    outFrame = inFrame
+                    snr = 0
+                }
+
+                let outRMS = computeRMS(outFrame)
+                var totalBuffered = mf_ring_available_read(inRing)
+
+                if let shm = shm {
+                    let maxQueued = n * 4 // 40 ms cap
+                    let targetQueued = n * 2 // 20 ms target
+                    let queued = mf_shm_available_read(shm)
+                    if queued > maxQueued {
+                        _ = mf_shm_discard(shm, queued - targetQueued)
+                    }
+
+                    _ = outFrame.withUnsafeBufferPointer { buf in
+                        mf_shm_write(shm, buf.baseAddress, n)
+                    }
+                    mf_shm_update_heartbeat(shm, mf_shm_now_ns())
+                    totalBuffered += mf_shm_available_read(shm)
+                }
+
+                if let outRing = outRing {
+                    let maxQueued = n * 6 // 60 ms cap
+                    let targetQueued = n * 2 // 20 ms target
+                    let queued = mf_ring_available_read(outRing)
+                    if queued > maxQueued {
+                        _ = mf_ring_discard(outRing, queued - targetQueued)
+                    }
+
+                    _ = outFrame.withUnsafeBufferPointer { buf in
+                        mf_ring_write(outRing, buf.baseAddress, n)
+                    }
+                    if shm == nil {
+                        totalBuffered += mf_ring_available_read(outRing)
+                    }
+                }
+
+                let latencyMs = (Double(totalBuffered) / Self.sampleRate) * 1000.0
+                let removedDB: Float
+                if cfg.noiseCancellationEnabled && inRMS > 1e-5 {
+                    let inDB = 20.0 * log10(max(inRMS, 1e-6))
+                    let outDB = 20.0 * log10(max(outRMS, 1e-6))
+                    removedDB = max(0, min(60, inDB - outDB))
+                } else {
+                    removedDB = 0
+                }
+
+                metricsLock.withLock { m in
+                    m.inputRMS = inRMS
+                    m.outputRMS = outRMS
+                    m.estimatedSNR = snr
+                    m.noiseRemovedDB = m.noiseRemovedDB * 0.8 + removedDB * 0.2
+                    m.latencyMs = latencyMs
+                }
+            }
+        }
+    }
+
+    private func computeRMS(_ samples: [Float]) -> Float {
+        var rms: Float = 0
+        vDSP_rmsqv(samples, 1, &rms, vDSP_Length(samples.count))
+        return rms
+    }
+
+    // MARK: - Active Device Health Listeners (Bluetooth / Sample-Rate Recovery)
+
+    private func installDeviceHealthListeners(deviceID: AudioDeviceID) {
+        removeDeviceHealthListeners()
+        monitoredInputDeviceID = deviceID
+
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, self.isRunning else { return }
+            self.onDeviceInterrupted?()
+        }
+        deviceHealthListenerBlock = block
+
+        var srAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var aliveAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectAddPropertyListenerBlock(deviceID, &srAddr, DispatchQueue.main, block)
+        AudioObjectAddPropertyListenerBlock(deviceID, &aliveAddr, DispatchQueue.main, block)
+    }
+
+    private func removeDeviceHealthListeners() {
+        guard let devID = monitoredInputDeviceID, let block = deviceHealthListenerBlock else { return }
+        var srAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var aliveAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(devID, &srAddr, DispatchQueue.main, block)
+        AudioObjectRemovePropertyListenerBlock(devID, &aliveAddr, DispatchQueue.main, block)
+        monitoredInputDeviceID = nil
+        deviceHealthListenerBlock = nil
+    }
+}
+
+private func inputRenderCallback(
+    inRefCon: UnsafeMutableRawPointer,
+    ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+    inTimeStamp: UnsafePointer<AudioTimeStamp>,
+    inBusNumber: UInt32,
+    inNumberFrames: UInt32,
+    ioData: UnsafeMutablePointer<AudioBufferList>?
+) -> OSStatus {
+    let pipeline = Unmanaged<AudioPipeline>.fromOpaque(inRefCon).takeUnretainedValue()
+    return pipeline.handleInput(
+        ioActionFlags: ioActionFlags,
+        inTimeStamp: inTimeStamp,
+        inBusNumber: inBusNumber,
+        inNumberFrames: inNumberFrames
+    )
+}
+
+private func outputRenderCallback(
+    inRefCon: UnsafeMutableRawPointer,
+    ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+    inTimeStamp: UnsafePointer<AudioTimeStamp>,
+    inBusNumber: UInt32,
+    inNumberFrames: UInt32,
+    ioData: UnsafeMutablePointer<AudioBufferList>?
+) -> OSStatus {
+    let pipeline = Unmanaged<AudioPipeline>.fromOpaque(inRefCon).takeUnretainedValue()
+    return pipeline.handleOutput(inNumberFrames: inNumberFrames, ioData: ioData)
+}

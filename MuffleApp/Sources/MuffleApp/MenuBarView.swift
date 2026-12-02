@@ -1,0 +1,649 @@
+import AppKit
+import CoreAudio
+import SwiftUI
+
+struct MenuBarView: View {
+    @ObservedObject var vm: MuffleViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            headerSection
+            tabSwitcher
+
+            if vm.selectedTab == .microphone {
+                microphoneTabView
+            } else {
+                speakerTabView
+            }
+
+            if let err = vm.errorMessage {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(MuffleTheme.brandRed)
+                        .font(.caption)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(MuffleTheme.brandRed)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    MuffleTheme.brandRed.opacity(0.09),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
+            }
+
+            settingsCard
+            footerSection
+        }
+        .padding(16)
+        .frame(width: 356)
+        .background(
+            MuffleTheme.canvasBone,
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(MuffleTheme.brandInk.opacity(0.10), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .foregroundStyle(MuffleTheme.brandInk)
+        .tint(MuffleTheme.brandBlue)
+        .preferredColorScheme(.light)
+    }
+
+    // MARK: - Branded Header
+
+    private var headerSection: some View {
+        HStack(spacing: 10) {
+            MuffleLogoMark(height: 18, dotColor: headerDotColor, monogramColor: MuffleTheme.brandInk)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Muffle")
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                    .foregroundStyle(MuffleTheme.brandInk)
+
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(overallStatusColor)
+                        .frame(width: 6, height: 6)
+                    Text(overallStatusText)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(MuffleTheme.mutedInk)
+                }
+            }
+
+            Spacer()
+
+            if vm.selectedTab == .microphone {
+                Button(action: { vm.toggleManualMic() }) {
+                    Text(vm.isMicRunning ? "Stop" : "Start")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(minWidth: 56)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .tint(vm.isMicRunning ? MuffleTheme.brandRed : MuffleTheme.brandBlue)
+            } else {
+                Button(action: { vm.toggleManualSpeaker() }) {
+                    Text(vm.isSpkRunning ? "Stop" : "Start")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(minWidth: 56)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .tint(vm.isSpkRunning ? MuffleTheme.brandRed : MuffleTheme.brandBlue)
+                .disabled(!vm.hasMuffleSpeakerDriver)
+            }
+        }
+    }
+
+    // MARK: - Branded Tab Switcher
+
+    private var tabSwitcher: some View {
+        HStack(spacing: 4) {
+            tabPill(tab: .microphone, icon: "mic.fill", isLive: vm.isMicRunning)
+            tabPill(tab: .speaker, icon: "speaker.wave.2.fill", isLive: vm.isSpkRunning)
+        }
+        .padding(4)
+        .background(
+            MuffleTheme.brandInk.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+    }
+
+    private func tabPill(tab: MuffleTab, icon: String, isLive: Bool) -> some View {
+        let selected = (vm.selectedTab == tab)
+        return Button(action: { vm.selectedTab = tab }) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(tab.rawValue)
+                    .font(.system(size: 12, weight: .semibold))
+                if isLive {
+                    Circle()
+                        .fill(selected ? Color.white : MuffleTheme.brandBlue)
+                        .frame(width: 5, height: 5)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .foregroundStyle(selected ? Color.white : MuffleTheme.mutedInk)
+            .background(
+                selected ? MuffleTheme.brandBlue : Color.clear,
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Microphone Tab
+
+    private var microphoneTabView: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            driverBanner(
+                channelInstalled: vm.hasMuffleMicDriver,
+                title: "Muffle Microphone Ready",
+                activeClients: vm.micActiveClients,
+                idleHint: "Select \"Muffle Microphone\" in Zoom, OBS, Meet, or Discord"
+            )
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Remove Mic Noise")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(MuffleTheme.brandInk)
+                        Text("DeepFilterNet3 · 48 kHz real-time AI")
+                            .font(.caption2)
+                            .foregroundStyle(MuffleTheme.mutedInk)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $vm.isMicNoiseCancellationEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Suppression Strength")
+                            .font(.caption)
+                            .foregroundStyle(MuffleTheme.mutedInk)
+                        Spacer()
+                        Text(vm.micSuppressionStrengthDB >= 99 ? "Max" : "\(Int(vm.micSuppressionStrengthDB.rounded())) dB")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(vm.isMicNoiseCancellationEnabled ? MuffleTheme.brandBlue : MuffleTheme.mutedInk)
+                    }
+                    Slider(value: $vm.micSuppressionStrengthDB, in: 6...100)
+                        .disabled(!vm.isMicNoiseCancellationEnabled)
+                }
+
+                Divider()
+                    .opacity(0.4)
+
+                // Voice Studio DSP Controls (Phase 5)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 4) {
+                        Text("Profile")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(MuffleTheme.mutedInk)
+                        Spacer()
+                        HStack(spacing: 3) {
+                            ForEach(VoiceQualityPreset.allCases, id: \.self) { preset in
+                                let active = (vm.voicePreset == preset)
+                                Button(action: { vm.voicePreset = preset }) {
+                                    Text(preset.rawValue)
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .foregroundStyle(active ? Color.white : MuffleTheme.mutedInk)
+                                        .background(
+                                            active ? MuffleTheme.brandBlue : MuffleTheme.brandInk.opacity(0.06),
+                                            in: Capsule()
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        dspChip(title: "Smart Gate", icon: "waveform.path.ecg", isOn: $vm.isVadGateEnabled)
+                        dspChip(title: "Voice Boost", icon: "dial.high", isOn: $vm.isAgcEnabled)
+                        dspChip(title: "Echo Cancel", icon: "ear.and.waveform", isOn: $vm.isEchoCancellationEnabled)
+                    }
+                }
+                .disabled(!vm.isMicNoiseCancellationEnabled)
+                .opacity(vm.isMicNoiseCancellationEnabled ? 1.0 : 0.5)
+            }
+            .padding(12)
+            .background(
+                MuffleTheme.surfaceCard,
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        vm.isMicRunning && vm.isMicNoiseCancellationEnabled
+                            ? MuffleTheme.brandBlue.opacity(0.45)
+                            : MuffleTheme.brandInk.opacity(0.08),
+                        lineWidth: 1
+                    )
+            )
+
+            VStack(alignment: .leading, spacing: 7) {
+                LevelMeterRow(
+                    label: "Mic In",
+                    level: vm.micInputLevel,
+                    gradient: MuffleTheme.inputMeterGradient
+                )
+                LevelMeterRow(
+                    label: vm.isMicNoiseCancellationEnabled ? "Cleaned" : "Bypass",
+                    level: vm.micOutputLevel,
+                    gradient: vm.isMicNoiseCancellationEnabled
+                        ? MuffleTheme.cleanedMeterGradient
+                        : MuffleTheme.bypassMeterGradient
+                )
+                if vm.isMicRunning {
+                    HStack {
+                        if vm.isMicNoiseCancellationEnabled {
+                            Text(String(format: "Noise: -%.1f dB · SNR: %.0f dB", vm.micNoiseRemovedDB, vm.micEstimatedSNR))
+                        } else {
+                            Text("Bypass active")
+                        }
+                        Spacer()
+                        Text(String(format: "%.0f ms", vm.micLatencyMs))
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(MuffleTheme.mutedInk)
+                }
+            }
+            .padding(.horizontal, 2)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Physical Microphone")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(MuffleTheme.mutedInk)
+                    Spacer()
+                    if vm.inputPickerSelection == MuffleViewModel.automaticDeviceTag {
+                        Text(vm.activeInputDeviceName)
+                            .font(.caption2)
+                            .foregroundStyle(MuffleTheme.brandBlue)
+                            .lineLimit(1)
+                    }
+                }
+                Picker("Microphone", selection: $vm.inputPickerSelection) {
+                    Text("Automatic (Follow System)").tag(MuffleViewModel.automaticDeviceTag)
+                    Divider()
+                    ForEach(vm.deviceManager.inputDevices) { device in
+                        Text(device.name).tag(device.id)
+                    }
+                }
+                .labelsHidden()
+            }
+
+            if vm.hasMuffleMicDriver {
+                HStack {
+                    Button(action: { vm.toggleMicMonitor() }) {
+                        Label(
+                            vm.isMonitoringMic ? "Stop Mic Test" : "Test Mic (Hear Yourself)",
+                            systemImage: vm.isMonitoringMic ? "headphones.circle.fill" : "headphones"
+                        )
+                        .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(vm.isMonitoringMic ? MuffleTheme.brandBlue : MuffleTheme.brandInk)
+
+                    Spacer()
+                    if vm.isMonitoringMic {
+                        Text("Use headphones")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(MuffleTheme.brandAmber)
+                    }
+                }
+            }
+        }
+    }
+
+    private func dspChip(title: String, icon: String, isOn: Binding<Bool>) -> some View {
+        Button(action: { isOn.wrappedValue.toggle() }) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 9, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5)
+            .padding(.horizontal, 4)
+            .foregroundStyle(isOn.wrappedValue ? MuffleTheme.brandBlue : MuffleTheme.mutedInk)
+            .background(
+                isOn.wrappedValue ? MuffleTheme.brandBlue.opacity(0.12) : MuffleTheme.brandInk.opacity(0.05),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        isOn.wrappedValue ? MuffleTheme.brandBlue.opacity(0.35) : Color.clear,
+                        lineWidth: 1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Speaker Tab
+
+    private var speakerTabView: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            driverBanner(
+                channelInstalled: vm.hasMuffleSpeakerDriver,
+                title: "Muffle Speaker Ready",
+                activeClients: vm.spkActiveClients,
+                idleHint: "Select \"Muffle Speaker\" as Speaker in Zoom, Meet, or Discord"
+            )
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Remove Incoming Noise")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(MuffleTheme.brandInk)
+                        Text("Cleans background noise from other callers")
+                            .font(.caption2)
+                            .foregroundStyle(MuffleTheme.mutedInk)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $vm.isSpkNoiseCancellationEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Suppression Strength")
+                            .font(.caption)
+                            .foregroundStyle(MuffleTheme.mutedInk)
+                        Spacer()
+                        Text(vm.spkSuppressionStrengthDB >= 99 ? "Max" : "\(Int(vm.spkSuppressionStrengthDB.rounded())) dB")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(vm.isSpkNoiseCancellationEnabled ? MuffleTheme.brandBlue : MuffleTheme.mutedInk)
+                    }
+                    Slider(value: $vm.spkSuppressionStrengthDB, in: 6...100)
+                        .disabled(!vm.isSpkNoiseCancellationEnabled)
+                }
+            }
+            .padding(12)
+            .background(
+                MuffleTheme.surfaceCard,
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        vm.isSpkRunning && vm.isSpkNoiseCancellationEnabled
+                            ? MuffleTheme.brandBlue.opacity(0.45)
+                            : MuffleTheme.brandInk.opacity(0.08),
+                        lineWidth: 1
+                    )
+            )
+
+            VStack(alignment: .leading, spacing: 7) {
+                LevelMeterRow(
+                    label: "Call In",
+                    level: vm.spkInputLevel,
+                    gradient: MuffleTheme.inputMeterGradient
+                )
+                LevelMeterRow(
+                    label: vm.isSpkNoiseCancellationEnabled ? "Cleaned" : "Bypass",
+                    level: vm.spkOutputLevel,
+                    gradient: vm.isSpkNoiseCancellationEnabled
+                        ? MuffleTheme.cleanedMeterGradient
+                        : MuffleTheme.bypassMeterGradient
+                )
+                if vm.isSpkRunning {
+                    HStack {
+                        if vm.isSpkNoiseCancellationEnabled {
+                            Text(String(format: "Noise: -%.1f dB · SNR: %.0f dB", vm.spkNoiseRemovedDB, vm.spkEstimatedSNR))
+                        } else {
+                            Text("Bypass active")
+                        }
+                        Spacer()
+                        Text(String(format: "%.0f ms", vm.spkLatencyMs))
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(MuffleTheme.mutedInk)
+                }
+            }
+            .padding(.horizontal, 2)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Physical Headphones / Speakers")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(MuffleTheme.mutedInk)
+                    Spacer()
+                    if vm.outputPickerSelection == MuffleViewModel.automaticDeviceTag {
+                        Text(vm.activeOutputDeviceName)
+                            .font(.caption2)
+                            .foregroundStyle(MuffleTheme.brandBlue)
+                            .lineLimit(1)
+                    }
+                }
+                Picker("Speaker", selection: $vm.outputPickerSelection) {
+                    Text("Automatic (Follow System)").tag(MuffleViewModel.automaticDeviceTag)
+                    Divider()
+                    ForEach(vm.deviceManager.outputDevices) { device in
+                        Text(device.name).tag(device.id)
+                    }
+                }
+                .labelsHidden()
+            }
+        }
+    }
+
+    // MARK: - Driver Banner (Ready vs One-Click Install/Update)
+
+    @ViewBuilder
+    private func driverBanner(channelInstalled: Bool, title: String, activeClients: UInt32, idleHint: String) -> some View {
+        if channelInstalled && vm.driverHealth == .ready {
+            HStack(spacing: 8) {
+                Image(systemName: activeClients > 0 ? "dot.radiowaves.left.and.right" : "checkmark.circle.fill")
+                    .foregroundStyle(MuffleTheme.brandBlue)
+                    .font(.caption)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(MuffleTheme.brandInk)
+                    Text(activeClients > 0
+                         ? "\(activeClients) app\(activeClients == 1 ? "" : "s") connected"
+                         : idleHint)
+                        .font(.caption2)
+                        .foregroundStyle(MuffleTheme.mutedInk)
+                }
+                Spacer()
+            }
+            .padding(10)
+            .background(
+                MuffleTheme.brandBlue.opacity(0.08),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(MuffleTheme.brandBlue.opacity(0.20), lineWidth: 1)
+            )
+        } else {
+            let isUpdate = (vm.driverHealth != .notInstalled)
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(MuffleTheme.brandAmber)
+                    .font(.caption)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isUpdate ? "Driver Update Available" : "Muffle Driver Required")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(MuffleTheme.brandInk)
+                    Text(isUpdate ? "Update Muffle.driver to v0.4.0 for full compatibility." : "Install Muffle Microphone & Speaker virtual devices.")
+                        .font(.caption2)
+                        .foregroundStyle(MuffleTheme.mutedInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                Button(action: { vm.installOrUpdateDriver() }) {
+                    Text(vm.isInstallingDriver ? "Installing…" : (isUpdate ? "Update" : "Install"))
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(MuffleTheme.brandBlue)
+                .disabled(vm.isInstallingDriver)
+            }
+            .padding(10)
+            .background(
+                MuffleTheme.brandAmber.opacity(0.12),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+        }
+    }
+
+    private var settingsCard: some View {
+        VStack(spacing: 8) {
+            if vm.hasMuffleMicDriver || vm.hasMuffleSpeakerDriver {
+                HStack {
+                    Text("Auto-Wake on Calls")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(MuffleTheme.brandInk)
+                    Spacer()
+                    Toggle("", isOn: $vm.autoWakeEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
+            }
+
+            HStack {
+                Text("Launch at Login")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(MuffleTheme.brandInk)
+                Spacer()
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { vm.launchAtLogin },
+                        set: { vm.setLaunchAtLogin($0) }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+
+            Divider()
+                .opacity(0.4)
+
+            HStack {
+                Text("Shortcuts")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(MuffleTheme.mutedInk)
+                Spacer()
+                Text("⌘⇧N Denoise · ⌘⇧M Start/Stop")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(MuffleTheme.mutedInk)
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity)
+        .background(
+            MuffleTheme.surfaceCard,
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(MuffleTheme.brandInk.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private var footerSection: some View {
+        HStack {
+            Button("Refresh Devices") {
+                vm.deviceManager.refreshDevices()
+                vm.refreshDriverHealth()
+            }
+            .buttonStyle(.link)
+            .font(.caption)
+
+            Spacer()
+
+            Button("Quit Muffle") {
+                vm.stopAll()
+                NSApplication.shared.terminate(nil)
+            }
+            .buttonStyle(.plain)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(MuffleTheme.mutedInk)
+        }
+        .padding(.horizontal, 2)
+    }
+
+    private var headerDotColor: Color {
+        let mode = vm.selectedTab == .microphone ? vm.micRunMode : vm.spkRunMode
+        let ncEnabled = vm.selectedTab == .microphone ? vm.isMicNoiseCancellationEnabled : vm.isSpkNoiseCancellationEnabled
+        switch mode {
+        case .autoActive, .manualActive:
+            return ncEnabled ? MuffleTheme.brandBlue : MuffleTheme.brandAmber
+        default:
+            return MuffleTheme.brandBlue
+        }
+    }
+
+    private var overallStatusColor: Color {
+        let mode = vm.selectedTab == .microphone ? vm.micRunMode : vm.spkRunMode
+        let ncEnabled = vm.selectedTab == .microphone ? vm.isMicNoiseCancellationEnabled : vm.isSpkNoiseCancellationEnabled
+        switch mode {
+        case .idle: return MuffleTheme.mutedInk
+        case .sleeping: return MuffleTheme.brandBlue.opacity(0.6)
+        case .autoActive, .manualActive: return ncEnabled ? MuffleTheme.brandBlue : MuffleTheme.brandAmber
+        }
+    }
+
+    private var overallStatusText: String {
+        let mode = vm.selectedTab == .microphone ? vm.micRunMode : vm.spkRunMode
+        let ncEnabled = vm.selectedTab == .microphone ? vm.isMicNoiseCancellationEnabled : vm.isSpkNoiseCancellationEnabled
+        switch mode {
+        case .idle: return "Idle"
+        case .sleeping: return "Sleeping · Waiting for call"
+        case .autoActive: return ncEnabled ? "Active · In Call" : "Bypassed · In Call"
+        case .manualActive: return ncEnabled ? "Denoising Active" : "Bypassed (Manual)"
+        }
+    }
+}
+
+private struct LevelMeterRow: View {
+    let label: String
+    let level: Float
+    let gradient: LinearGradient
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(MuffleTheme.mutedInk)
+                .frame(width: 48, alignment: .leading)
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(MuffleTheme.brandInk.opacity(0.08))
+                    Capsule()
+                        .fill(gradient)
+                        .frame(width: max(0, geo.size.width * CGFloat(level)))
+                        .animation(.linear(duration: 0.05), value: level)
+                }
+            }
+            .frame(height: 6)
+        }
+    }
+}

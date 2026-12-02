@@ -1,0 +1,813 @@
+import AppKit
+import AVFoundation
+import CDeepFilter
+import Combine
+import CoreAudio
+import Foundation
+import ServiceManagement
+
+enum MuffleTab: String, CaseIterable {
+    case microphone = "Microphone"
+    case speaker = "Speaker"
+}
+
+enum VoiceQualityPreset: String, CaseIterable {
+    case natural = "Natural"
+    case balanced = "Balanced"
+    case crisp = "Crisp"
+
+    var postFilterBeta: Float {
+        switch self {
+        case .natural:  return 0.0
+        case .balanced: return 0.02
+        case .crisp:    return 0.05
+        }
+    }
+}
+
+enum PipelineRunMode: Equatable {
+    case idle
+    case sleeping
+    case autoActive
+    case manualActive
+
+    var isRunning: Bool {
+        self == .autoActive || self == .manualActive
+    }
+}
+
+enum DriverHealthStatus: Equatable {
+    case ready
+    case outdated(installedVersion: UInt32)
+    case notInstalled
+}
+
+@MainActor
+final class MuffleViewModel: ObservableObject {
+    private enum PrefKey {
+        static let autoWake = "muffle.autoWakeEnabled"
+        static let micNC = "muffle.micNoiseCancellationEnabled"
+        static let micStrength = "muffle.micSuppressionStrengthDB"
+        static let spkNC = "muffle.spkNoiseCancellationEnabled"
+        static let spkStrength = "muffle.spkSuppressionStrengthDB"
+        static let inputUID = "muffle.selectedInputUID"
+        static let outputUID = "muffle.selectedOutputUID"
+        static let followSystemInput = "muffle.followSystemInput"
+        static let followSystemOutput = "muffle.followSystemOutput"
+        static let voicePreset = "muffle.voicePreset"
+        static let vadGate = "muffle.vadGateEnabled"
+        static let agc = "muffle.agcEnabled"
+        static let echoCancel = "muffle.echoCancellationEnabled"
+    }
+
+    static let automaticDeviceTag: AudioDeviceID = 0
+
+    // MARK: - UI Tab
+    @Published var selectedTab: MuffleTab = .microphone
+
+    // MARK: - Driver Health
+    @Published var driverHealth: DriverHealthStatus = .notInstalled
+    @Published var isInstallingDriver: Bool = false
+
+    // MARK: - Mic State
+    @Published var micRunMode: PipelineRunMode = .idle
+    @Published var micActiveClients: UInt32 = 0
+    @Published var isMicNoiseCancellationEnabled: Bool {
+        didSet {
+            micPipeline.noiseCancellationEnabled = isMicNoiseCancellationEnabled
+            defaults.set(isMicNoiseCancellationEnabled, forKey: PrefKey.micNC)
+        }
+    }
+    @Published var micSuppressionStrengthDB: Double {
+        didSet {
+            micPipeline.attenuationLimitDB = Float(micSuppressionStrengthDB)
+            defaults.set(micSuppressionStrengthDB, forKey: PrefKey.micStrength)
+        }
+    }
+    @Published var voicePreset: VoiceQualityPreset {
+        didSet {
+            defaults.set(voicePreset.rawValue, forKey: PrefKey.voicePreset)
+            restartMicIfRunning()
+        }
+    }
+    @Published var isVadGateEnabled: Bool {
+        didSet {
+            micPipeline.vadGateEnabled = isVadGateEnabled
+            defaults.set(isVadGateEnabled, forKey: PrefKey.vadGate)
+        }
+    }
+    @Published var isAgcEnabled: Bool {
+        didSet {
+            micPipeline.agcEnabled = isAgcEnabled
+            defaults.set(isAgcEnabled, forKey: PrefKey.agc)
+        }
+    }
+    @Published var isEchoCancellationEnabled: Bool {
+        didSet {
+            defaults.set(isEchoCancellationEnabled, forKey: PrefKey.echoCancel)
+            restartMicIfRunning()
+        }
+    }
+    @Published var isMonitoringMic: Bool = false
+    @Published var micInputLevel: Float = 0
+    @Published var micOutputLevel: Float = 0
+    @Published var micEstimatedSNR: Float = 0
+    @Published var micNoiseRemovedDB: Float = 0
+    @Published var micLatencyMs: Double = 0
+
+    // MARK: - Speaker State
+    @Published var spkRunMode: PipelineRunMode = .idle
+    @Published var spkActiveClients: UInt32 = 0
+    @Published var isSpkNoiseCancellationEnabled: Bool {
+        didSet {
+            spkPipeline.noiseCancellationEnabled = isSpkNoiseCancellationEnabled
+            defaults.set(isSpkNoiseCancellationEnabled, forKey: PrefKey.spkNC)
+        }
+    }
+    @Published var spkSuppressionStrengthDB: Double {
+        didSet {
+            spkPipeline.attenuationLimitDB = Float(spkSuppressionStrengthDB)
+            defaults.set(spkSuppressionStrengthDB, forKey: PrefKey.spkStrength)
+        }
+    }
+    @Published var spkInputLevel: Float = 0
+    @Published var spkOutputLevel: Float = 0
+    @Published var spkEstimatedSNR: Float = 0
+    @Published var spkNoiseRemovedDB: Float = 0
+    @Published var spkLatencyMs: Double = 0
+
+    // MARK: - Shared Settings & Devices
+    @Published var autoWakeEnabled: Bool {
+        didSet {
+            defaults.set(autoWakeEnabled, forKey: PrefKey.autoWake)
+            handleAutoWakeSettingChanged()
+        }
+    }
+    @Published var launchAtLogin: Bool = false
+
+    /// 0 (`automaticDeviceTag`) means "Automatic (Follow System Default)".
+    @Published var inputPickerSelection: AudioDeviceID = 0 {
+        didSet { handleInputSelectionChanged() }
+    }
+    @Published var outputPickerSelection: AudioDeviceID = 0 {
+        didSet { handleOutputSelectionChanged() }
+    }
+
+    @Published var micPermissionGranted: Bool = false
+    @Published var errorMessage: String?
+
+    let deviceManager = AudioDeviceManager()
+    private let defaults = UserDefaults.standard
+    private let micPipeline = AudioPipeline()
+    private let spkPipeline = SpeakerPipeline()
+    private let hotkeyManager = HotkeyManager()
+    private var shmHandle: OpaquePointer?
+
+    private var meterTimer: Timer?
+    private var clientWatchTimer: Timer?
+    private var micSleepGraceWorkItem: DispatchWorkItem?
+    private var spkSleepGraceWorkItem: DispatchWorkItem?
+    private var deviceRecoveryWorkItem: DispatchWorkItem?
+    private var cancellables = Set<AnyCancellable>()
+
+    // Sleep/Wake resume memory
+    private var resumeMicManualAfterWake = false
+    private var resumeSpkManualAfterWake = false
+
+    var isMicRunning: Bool { micRunMode.isRunning }
+    var isSpkRunning: Bool { spkRunMode.isRunning }
+    var isAnyRunning: Bool { isMicRunning || isSpkRunning }
+
+    var hasMuffleMicDriver: Bool { deviceManager.hasMuffleMicDriver }
+    var hasMuffleSpeakerDriver: Bool { deviceManager.hasMuffleSpeakerDriver }
+
+    var resolvedInputDeviceID: AudioDeviceID? {
+        if inputPickerSelection == Self.automaticDeviceTag {
+            return deviceManager.systemDefaultPhysicalInputID ?? deviceManager.inputDevices.first?.id
+        }
+        return inputPickerSelection
+    }
+
+    var resolvedOutputDeviceID: AudioDeviceID? {
+        if outputPickerSelection == Self.automaticDeviceTag {
+            return deviceManager.systemDefaultPhysicalOutputID ?? deviceManager.outputDevices.first?.id
+        }
+        return outputPickerSelection
+    }
+
+    var activeInputDeviceName: String {
+        guard let id = resolvedInputDeviceID,
+              let dev = deviceManager.inputDevices.first(where: { $0.id == id }) else {
+            return "None"
+        }
+        return dev.name
+    }
+
+    var activeOutputDeviceName: String {
+        guard let id = resolvedOutputDeviceID,
+              let dev = deviceManager.outputDevices.first(where: { $0.id == id }) else {
+            return "None"
+        }
+        return dev.name
+    }
+
+    init() {
+        let d = UserDefaults.standard
+        self.autoWakeEnabled = d.object(forKey: PrefKey.autoWake) as? Bool ?? true
+        self.isMicNoiseCancellationEnabled = d.object(forKey: PrefKey.micNC) as? Bool ?? true
+        self.micSuppressionStrengthDB = d.object(forKey: PrefKey.micStrength) as? Double ?? 100.0
+        self.voicePreset = VoiceQualityPreset(rawValue: d.string(forKey: PrefKey.voicePreset) ?? "") ?? .balanced
+        self.isVadGateEnabled = d.object(forKey: PrefKey.vadGate) as? Bool ?? true
+        self.isAgcEnabled = d.object(forKey: PrefKey.agc) as? Bool ?? false
+        self.isEchoCancellationEnabled = d.object(forKey: PrefKey.echoCancel) as? Bool ?? false
+        self.isSpkNoiseCancellationEnabled = d.object(forKey: PrefKey.spkNC) as? Bool ?? true
+        self.spkSuppressionStrengthDB = d.object(forKey: PrefKey.spkStrength) as? Double ?? 100.0
+        self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+
+        shmHandle = mf_shm_open(false)
+        checkMicPermission()
+
+        micPipeline.onDeviceInterrupted = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.scheduleDeviceRecovery()
+            }
+        }
+
+        setupDeviceSubscriptions()
+        setupSleepWakeObservers()
+        setupGlobalHotkeys()
+        startClientWatchTimer()
+        refreshDriverHealth()
+        updateIdleOrSleepingStates()
+    }
+
+    deinit {
+        hotkeyManager.unregister()
+        clientWatchTimer?.invalidate()
+        meterTimer?.invalidate()
+        micSleepGraceWorkItem?.cancel()
+        spkSleepGraceWorkItem?.cancel()
+        deviceRecoveryWorkItem?.cancel()
+        if let shm = shmHandle {
+            mf_shm_set_app_active(shm, false)
+            mf_shm_spk_set_app_active(shm, false)
+            mf_shm_close(shm)
+        }
+    }
+
+    // MARK: - Driver Health & One-Click Install/Update
+
+    func refreshDriverHealth() {
+        guard hasMuffleMicDriver && hasMuffleSpeakerDriver else {
+            driverHealth = hasMuffleMicDriver ? .outdated(installedVersion: 200) : .notInstalled
+            return
+        }
+        if shmHandle == nil { shmHandle = mf_shm_open(false) }
+        guard let shm = shmHandle else {
+            driverHealth = .ready
+            return
+        }
+        let ver = mf_shm_get_driver_version(shm)
+        if ver >= DriverInstaller.expectedDriverVersion {
+            driverHealth = .ready
+        } else {
+            driverHealth = .outdated(installedVersion: ver)
+        }
+    }
+
+    func installOrUpdateDriver() {
+        guard !isInstallingDriver else { return }
+        isInstallingDriver = true
+        errorMessage = nil
+
+        let wasMicManual = (micRunMode == .manualActive)
+        let wasSpkManual = (spkRunMode == .manualActive)
+        stopAll()
+
+        Task {
+            do {
+                try await DriverInstaller.installEmbeddedDriver()
+                // Wait briefly for coreaudiod to finish restarting and re-registering devices
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                if let old = shmHandle {
+                    mf_shm_close(old)
+                    shmHandle = nil
+                }
+                shmHandle = mf_shm_open(false)
+                deviceManager.refreshDevices()
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                refreshDriverHealth()
+                updateIdleOrSleepingStates()
+                if wasMicManual { startMic(manual: true) }
+                if wasSpkManual { startSpeaker(manual: true) }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            isInstallingDriver = false
+        }
+    }
+
+    // MARK: - Permissions & Launch at Login
+
+    func checkMicPermission() {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            micPermissionGranted = true
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                Task { @MainActor in
+                    self?.micPermissionGranted = granted
+                }
+            }
+        default:
+            micPermissionGranted = false
+        }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        errorMessage = nil
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        } catch {
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            errorMessage = "Launch at Login requires Muffle.app in /Applications (\(error.localizedDescription))."
+        }
+    }
+
+    // MARK: - Mic Controls
+
+    func toggleManualMic() {
+        if isMicRunning {
+            stopMic()
+        } else {
+            startMic(manual: true)
+        }
+    }
+
+    func toggleMicMonitor() {
+        isMonitoringMic.toggle()
+        if isMonitoringMic {
+            startMic(manual: true)
+        } else if isMicRunning {
+            restartMicIfRunning()
+        }
+    }
+
+    func startMic(manual: Bool) {
+        micSleepGraceWorkItem?.cancel()
+        micSleepGraceWorkItem = nil
+        errorMessage = nil
+
+        guard micPermissionGranted else {
+            checkMicPermission()
+            errorMessage = "Microphone permission is required. Enable Muffle in System Settings > Privacy & Security > Microphone."
+            isMonitoringMic = false
+            return
+        }
+        guard let inID = resolvedInputDeviceID else {
+            errorMessage = "No physical input microphone detected."
+            isMonitoringMic = false
+            return
+        }
+
+        let target: PipelineOutputTarget
+        var monitorOut: (deviceID: AudioDeviceID, channels: Int)? = nil
+
+        if hasMuffleMicDriver {
+            if shmHandle == nil { shmHandle = mf_shm_open(false) }
+            guard let shm = shmHandle else {
+                errorMessage = AudioPipelineError.sharedMemoryUnavailable.localizedDescription
+                return
+            }
+            target = .sharedMemory(shm)
+            if isMonitoringMic, let outID = resolvedOutputDeviceID {
+                let ch = deviceManager.outputDevices.first(where: { $0.id == outID })?.outputChannels ?? 2
+                monitorOut = (outID, ch)
+            }
+        } else {
+            guard let outID = resolvedOutputDeviceID else {
+                errorMessage = "Install Muffle.driver or select a fallback output device."
+                return
+            }
+            let ch = deviceManager.outputDevices.first(where: { $0.id == outID })?.outputChannels ?? 2
+            target = .audioDevice(deviceID: outID, channels: ch)
+        }
+
+        micPipeline.noiseCancellationEnabled = isMicNoiseCancellationEnabled
+        micPipeline.attenuationLimitDB = Float(micSuppressionStrengthDB)
+        micPipeline.vadGateEnabled = isVadGateEnabled
+        micPipeline.agcEnabled = isAgcEnabled
+
+        do {
+            try micPipeline.start(
+                inputDeviceID: inID,
+                outputTarget: target,
+                monitorOutput: monitorOut,
+                postFilterBeta: voicePreset.postFilterBeta,
+                echoCancellationEnabled: isEchoCancellationEnabled
+            )
+            micRunMode = manual ? .manualActive : .autoActive
+            ensureMeterTimerRunning()
+        } catch {
+            errorMessage = error.localizedDescription
+            isMonitoringMic = false
+            updateIdleOrSleepingStates()
+        }
+    }
+
+    func stopMic() {
+        micSleepGraceWorkItem?.cancel()
+        micSleepGraceWorkItem = nil
+        isMonitoringMic = false
+        micPipeline.stop()
+        micInputLevel = 0
+        micOutputLevel = 0
+        micEstimatedSNR = 0
+        micNoiseRemovedDB = 0
+        micLatencyMs = 0
+        updateIdleOrSleepingStates()
+        stopMeterTimerIfUnused()
+    }
+
+    func restartMicIfRunning() {
+        guard isMicRunning else { return }
+        startMic(manual: micRunMode == .manualActive)
+    }
+
+    // MARK: - Speaker Controls
+
+    func toggleManualSpeaker() {
+        if isSpkRunning {
+            stopSpeaker()
+        } else {
+            startSpeaker(manual: true)
+        }
+    }
+
+    func startSpeaker(manual: Bool) {
+        spkSleepGraceWorkItem?.cancel()
+        spkSleepGraceWorkItem = nil
+        errorMessage = nil
+
+        guard hasMuffleSpeakerDriver else {
+            errorMessage = "Click 'Install / Update Driver' to enable Muffle Speaker denoising."
+            return
+        }
+        guard let outID = resolvedOutputDeviceID else {
+            errorMessage = "No physical headphones or speakers detected."
+            return
+        }
+        if shmHandle == nil { shmHandle = mf_shm_open(false) }
+        guard let shm = shmHandle else {
+            errorMessage = AudioPipelineError.sharedMemoryUnavailable.localizedDescription
+            return
+        }
+
+        let ch = deviceManager.outputDevices.first(where: { $0.id == outID })?.outputChannels ?? 2
+        spkPipeline.noiseCancellationEnabled = isSpkNoiseCancellationEnabled
+        spkPipeline.attenuationLimitDB = Float(spkSuppressionStrengthDB)
+
+        do {
+            try spkPipeline.start(shm: shm, outputDeviceID: outID, outputChannelCount: ch)
+            spkRunMode = manual ? .manualActive : .autoActive
+            ensureMeterTimerRunning()
+        } catch {
+            errorMessage = error.localizedDescription
+            updateIdleOrSleepingStates()
+        }
+    }
+
+    func stopSpeaker() {
+        spkSleepGraceWorkItem?.cancel()
+        spkSleepGraceWorkItem = nil
+        spkPipeline.stop()
+        spkInputLevel = 0
+        spkOutputLevel = 0
+        spkEstimatedSNR = 0
+        spkNoiseRemovedDB = 0
+        spkLatencyMs = 0
+        updateIdleOrSleepingStates()
+        stopMeterTimerIfUnused()
+    }
+
+    func restartSpeakerIfRunning() {
+        guard isSpkRunning else { return }
+        startSpeaker(manual: spkRunMode == .manualActive)
+    }
+
+    func stopAll() {
+        stopMic()
+        stopSpeaker()
+    }
+
+    // MARK: - Global Hotkeys & Sleep/Wake Resilience
+
+    private func setupGlobalHotkeys() {
+        hotkeyManager.register { [weak self] action in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch action {
+                case .toggleMicNoiseCancellation:
+                    self.isMicNoiseCancellationEnabled.toggle()
+                case .toggleMicStartStop:
+                    self.toggleManualMic()
+                }
+            }
+        }
+    }
+
+    private func setupSleepWakeObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.publisher(for: NSWorkspace.willSleepNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.handleSystemWillSleep()
+            }
+            .store(in: &cancellables)
+
+        nc.publisher(for: NSWorkspace.didWakeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.handleSystemDidWake()
+            }
+            .store(in: &cancellables)
+    }
+
+    private func handleSystemWillSleep() {
+        resumeMicManualAfterWake = (micRunMode == .manualActive)
+        resumeSpkManualAfterWake = (spkRunMode == .manualActive)
+        stopAll()
+    }
+
+    private func handleSystemDidWake() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self else { return }
+            self.deviceManager.refreshDevices()
+            self.refreshDriverHealth()
+            if self.resumeMicManualAfterWake {
+                self.resumeMicManualAfterWake = false
+                self.startMic(manual: true)
+            }
+            if self.resumeSpkManualAfterWake {
+                self.resumeSpkManualAfterWake = false
+                self.startSpeaker(manual: true)
+            }
+        }
+    }
+
+    private func scheduleDeviceRecovery() {
+        deviceRecoveryWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.deviceManager.refreshDevices()
+                if self.isMicRunning { self.restartMicIfRunning() }
+                if self.isSpkRunning { self.restartSpeakerIfRunning() }
+            }
+        }
+        deviceRecoveryWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    // MARK: - Device Subscriptions & Auto-Follow
+
+    private func setupDeviceSubscriptions() {
+        let followIn = defaults.object(forKey: PrefKey.followSystemInput) as? Bool ?? true
+        let followOut = defaults.object(forKey: PrefKey.followSystemOutput) as? Bool ?? true
+
+        if followIn {
+            inputPickerSelection = Self.automaticDeviceTag
+        }
+        if followOut {
+            outputPickerSelection = Self.automaticDeviceTag
+        }
+
+        deviceManager.$inputDevices
+            .combineLatest(deviceManager.$systemDefaultPhysicalInputID)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] inputs, _ in
+                self?.syncInputSelection(inputs: inputs)
+            }
+            .store(in: &cancellables)
+
+        deviceManager.$outputDevices
+            .combineLatest(deviceManager.$systemDefaultPhysicalOutputID)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] outputs, _ in
+                self?.syncOutputSelection(outputs: outputs)
+            }
+            .store(in: &cancellables)
+
+        deviceManager.$hasMuffleMicDriver
+            .combineLatest(deviceManager.$hasMuffleSpeakerDriver)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] hasMic, hasSpk in
+                guard let self else { return }
+                if (hasMic || hasSpk) && self.shmHandle == nil {
+                    self.shmHandle = mf_shm_open(false)
+                }
+                self.refreshDriverHealth()
+                self.updateIdleOrSleepingStates()
+            }
+            .store(in: &cancellables)
+    }
+
+    private func handleInputSelectionChanged() {
+        if inputPickerSelection == Self.automaticDeviceTag {
+            defaults.set(true, forKey: PrefKey.followSystemInput)
+        } else {
+            defaults.set(false, forKey: PrefKey.followSystemInput)
+            if let dev = deviceManager.inputDevices.first(where: { $0.id == inputPickerSelection }) {
+                defaults.set(dev.uid, forKey: PrefKey.inputUID)
+            }
+        }
+        restartMicIfRunning()
+    }
+
+    private func handleOutputSelectionChanged() {
+        if outputPickerSelection == Self.automaticDeviceTag {
+            defaults.set(true, forKey: PrefKey.followSystemOutput)
+        } else {
+            defaults.set(false, forKey: PrefKey.followSystemOutput)
+            if let dev = deviceManager.outputDevices.first(where: { $0.id == outputPickerSelection }) {
+                defaults.set(dev.uid, forKey: PrefKey.outputUID)
+            }
+        }
+        restartSpeakerIfRunning()
+        if isMonitoringMic { restartMicIfRunning() }
+    }
+
+    private func syncInputSelection(inputs: [AudioDeviceInfo]) {
+        let follow = defaults.object(forKey: PrefKey.followSystemInput) as? Bool ?? true
+        if follow {
+            if inputPickerSelection != Self.automaticDeviceTag {
+                inputPickerSelection = Self.automaticDeviceTag
+            } else if isMicRunning {
+                // Default system input changed (e.g., AirPods connected) — switch seamlessly!
+                restartMicIfRunning()
+            }
+            return
+        }
+
+        if inputPickerSelection == Self.automaticDeviceTag || !inputs.contains(where: { $0.id == inputPickerSelection }) {
+            if let savedUID = defaults.string(forKey: PrefKey.inputUID),
+               let saved = inputs.first(where: { $0.uid == savedUID }) {
+                inputPickerSelection = saved.id
+            } else {
+                inputPickerSelection = Self.automaticDeviceTag
+            }
+        }
+    }
+
+    private func syncOutputSelection(outputs: [AudioDeviceInfo]) {
+        let follow = defaults.object(forKey: PrefKey.followSystemOutput) as? Bool ?? true
+        if follow {
+            if outputPickerSelection != Self.automaticDeviceTag {
+                outputPickerSelection = Self.automaticDeviceTag
+            } else {
+                if isSpkRunning { restartSpeakerIfRunning() }
+                if isMonitoringMic { restartMicIfRunning() }
+            }
+            return
+        }
+
+        if outputPickerSelection == Self.automaticDeviceTag || !outputs.contains(where: { $0.id == outputPickerSelection }) {
+            if let savedUID = defaults.string(forKey: PrefKey.outputUID),
+               let saved = outputs.first(where: { $0.uid == savedUID }) {
+                outputPickerSelection = saved.id
+            } else {
+                outputPickerSelection = Self.automaticDeviceTag
+            }
+        }
+    }
+
+    // MARK: - Auto-Wake / Auto-Sleep
+
+    private func handleAutoWakeSettingChanged() {
+        if !autoWakeEnabled {
+            if micRunMode == .autoActive { stopMic() }
+            if spkRunMode == .autoActive { stopSpeaker() }
+        }
+        updateIdleOrSleepingStates()
+    }
+
+    private func updateIdleOrSleepingStates() {
+        if !micPipeline.isRunning {
+            micRunMode = (hasMuffleMicDriver && autoWakeEnabled) ? .sleeping : .idle
+        }
+        if !spkPipeline.isRunning {
+            spkRunMode = (hasMuffleSpeakerDriver && autoWakeEnabled) ? .sleeping : .idle
+        }
+    }
+
+    private func startClientWatchTimer() {
+        clientWatchTimer?.invalidate()
+        clientWatchTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.pollDriverClientActivity()
+            }
+        }
+    }
+
+    private func pollDriverClientActivity() {
+        guard hasMuffleMicDriver || hasMuffleSpeakerDriver else {
+            micActiveClients = 0
+            spkActiveClients = 0
+            return
+        }
+        if shmHandle == nil { shmHandle = mf_shm_open(false) }
+        guard let shm = shmHandle else { return }
+
+        let micClients = hasMuffleMicDriver ? mf_shm_get_client_active(shm) : 0
+        if micActiveClients != micClients { micActiveClients = micClients }
+
+        let spkClients = hasMuffleSpeakerDriver ? mf_shm_spk_get_client_active(shm) : 0
+        if spkActiveClients != spkClients { spkActiveClients = spkClients }
+
+        guard autoWakeEnabled else { return }
+
+        if micClients > 0 {
+            micSleepGraceWorkItem?.cancel()
+            micSleepGraceWorkItem = nil
+            if !isMicRunning && micPermissionGranted && resolvedInputDeviceID != nil {
+                startMic(manual: false)
+            }
+        } else if micRunMode == .autoActive && micSleepGraceWorkItem == nil {
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.micSleepGraceWorkItem = nil
+                    if self.micRunMode == .autoActive && self.micActiveClients == 0 {
+                        self.stopMic()
+                    }
+                }
+            }
+            micSleepGraceWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+        }
+
+        if spkClients > 0 {
+            spkSleepGraceWorkItem?.cancel()
+            spkSleepGraceWorkItem = nil
+            if !isSpkRunning && resolvedOutputDeviceID != nil {
+                startSpeaker(manual: false)
+            }
+        } else if spkRunMode == .autoActive && spkSleepGraceWorkItem == nil {
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.spkSleepGraceWorkItem = nil
+                    if self.spkRunMode == .autoActive && self.spkActiveClients == 0 {
+                        self.stopSpeaker()
+                    }
+                }
+            }
+            spkSleepGraceWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+        }
+    }
+
+    // MARK: - Live Meters
+
+    private func ensureMeterTimerRunning() {
+        guard meterTimer == nil else { return }
+        meterTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.isMicRunning {
+                    let m = self.micPipeline.currentMetrics()
+                    self.micInputLevel = Self.rmsToNormalized(m.inputRMS)
+                    self.micOutputLevel = Self.rmsToNormalized(m.outputRMS)
+                    self.micEstimatedSNR = m.estimatedSNR
+                    self.micNoiseRemovedDB = m.noiseRemovedDB
+                    self.micLatencyMs = m.latencyMs
+                }
+                if self.isSpkRunning {
+                    let s = self.spkPipeline.currentMetrics()
+                    self.spkInputLevel = Self.rmsToNormalized(s.inputRMS)
+                    self.spkOutputLevel = Self.rmsToNormalized(s.outputRMS)
+                    self.spkEstimatedSNR = s.estimatedSNR
+                    self.spkNoiseRemovedDB = s.noiseRemovedDB
+                    self.spkLatencyMs = s.latencyMs
+                }
+            }
+        }
+    }
+
+    private func stopMeterTimerIfUnused() {
+        guard !isAnyRunning else { return }
+        meterTimer?.invalidate()
+        meterTimer = nil
+    }
+
+    private static func rmsToNormalized(_ rms: Float) -> Float {
+        guard rms > 1e-6 else { return 0 }
+        let db = 20.0 * log10(rms)
+        return max(0, min(1, (db + 60.0) / 60.0))
+    }
+}

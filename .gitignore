@@ -1,0 +1,13 @@
+# Build outputs
+/build/
+/rust-denoiser/target/
+/MuffleApp/.build/
+/MuffleApp/.swiftpm/
+
+# macOS & IDE files
+.DS_Store
+*.swp
+*.swo
+*.xcuserdata
+*.xcworkspace/xcuserdata/
+.vscode/

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>Muffle</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.muffle.driver</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Muffle</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.4.0</string>
+    <key>CFBundleVersion</key>
+    <string>4</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>AudioServerPlugIn_SandboxSafe</key>
+    <true/>
+    <key>CFPlugInFactories</key>
+    <dict>
+        <key>7A6F5E4D-3C2B-1A09-8F7E-6D5C4B3A2918</key>
+        <string>MuffleDriverCreate</string>
+    </dict>
+    <key>CFPlugInTypes</key>
+    <dict>
+        <key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+        <array>
+            <string>7A6F5E4D-3C2B-1A09-8F7E-6D5C4B3A2918</string>
+        </array>
+    </dict>
+</dict>
+</plist>

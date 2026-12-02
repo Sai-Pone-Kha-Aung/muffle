@@ -1,0 +1,17 @@
+[package]
+name = "muffle-df"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "muffle_df"
+crate-type = ["staticlib"]
+
+[dependencies]
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet.git", tag = "v0.5.6", default-features = false, features = ["tract", "default-model-ll"] }
+ndarray = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
