@@ -23,7 +23,6 @@ Zoom / Meet ─▶ Muffle.driver ("Muffle Speaker") ─▶ SHM Speaker Ring (/mu
 
 ### Option A: One-Click `.pkg` Installer
 ```bash
-cd /Users/y2k/development/muffle
 make pkg
 open build/Muffle-Installer.pkg
 ```
@@ -31,16 +30,8 @@ Installs `/Applications/Muffle.app` and `/Library/Audio/Plug-Ins/HAL/Muffle.driv
 
 ### Option B: Developer Install (Local Build)
 ```bash
-cd /Users/y2k/development/muffle
 make install-driver
 make run
 ```
 
 *(To remove the driver: `make uninstall-driver`.)*
-
-### Signing for Public Distribution (Optional)
-```bash
-SIGN_APP_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
-SIGN_INSTALLER_IDENTITY="Developer ID Installer: Your Name (TEAMID)" \
-make pkg
-```
