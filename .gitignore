@@ -1,6 +1,7 @@
 # Build outputs
 /build/
 /rust-denoiser/target/
+/windows/target/
 /MuffleApp/.build/
 /MuffleApp/.swiftpm/
 

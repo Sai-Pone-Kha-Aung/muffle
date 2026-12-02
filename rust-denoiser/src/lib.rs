@@ -137,6 +137,87 @@ pub struct MfDenoiser {
 }
 
 impl MfDenoiser {
+    /// Safe Rust constructor for cross-platform Rust consumers (e.g., Windows app).
+    pub fn new(atten_lim_db: f32, post_filter_beta: f32) -> Result<Self, String> {
+        let df_params = DfParams::default();
+        let pf = post_filter_beta.clamp(0.0, 0.1);
+        let mut runtime_params = RuntimeParams::default_with_ch(1)
+            .with_atten_lim(atten_lim_db.clamp(0.0, 100.0));
+        if pf > 0.0 {
+            runtime_params = runtime_params.with_post_filter(pf);
+        }
+
+        let model = DfTract::new(df_params, &runtime_params)
+            .map_err(|e| format!("Failed to initialize DeepFilterNet: {e:?}"))?;
+        let frame_size = model.hop_size;
+        let sample_rate = model.sr as u32;
+        Ok(Self {
+            model,
+            frame_size,
+            sample_rate,
+            vad_gate: VadGate::new(),
+            agc: VoiceAgc::new(),
+        })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn frame_size(&self) -> usize {
+        self.frame_size
+    }
+
+    pub fn set_atten_lim(&mut self, atten_lim_db: f32) {
+        self.model.set_atten_lim(atten_lim_db.clamp(0.0, 100.0));
+    }
+
+    pub fn set_vad_gate(&mut self, enabled: bool, threshold_db: f32) {
+        self.vad_gate.enabled = enabled;
+        self.vad_gate.threshold_db = threshold_db.clamp(-20.0, 15.0);
+    }
+
+    pub fn set_agc(&mut self, enabled: bool, target_rms_db: f32) {
+        self.agc.enabled = enabled;
+        self.agc.set_target_db(target_rms_db);
+    }
+
+    /// Processes a single mono frame of `frame_size()` samples and returns local SNR (dB).
+    pub fn process_frame(&mut self, input: &[f32], output: &mut [f32]) -> f32 {
+        let n = self.frame_size;
+        if input.len() < n || output.len() < n {
+            return 0.0;
+        }
+        let in_slice = &input[..n];
+        let out_slice = &mut output[..n];
+
+        let in_view = match ArrayView2::from_shape((1, n), in_slice) {
+            Ok(v) => v,
+            Err(_) => {
+                out_slice.copy_from_slice(in_slice);
+                return 0.0;
+            }
+        };
+        let out_view = match ArrayViewMut2::from_shape((1, n), out_slice) {
+            Ok(v) => v,
+            Err(_) => {
+                out_slice.copy_from_slice(in_slice);
+                return 0.0;
+            }
+        };
+
+        let lsnr = match self.model.process(in_view, out_view) {
+            Ok(snr) => snr,
+            Err(_) => {
+                out_slice.copy_from_slice(in_slice);
+                return 0.0;
+            }
+        };
+
+        self.apply_post_dsp(out_slice, lsnr);
+        lsnr
+    }
+
     fn apply_post_dsp(&mut self, samples: &mut [f32], lsnr_db: f32) {
         let n = samples.len();
         if n == 0 {

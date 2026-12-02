@@ -1,0 +1,105 @@
+name: Build & Release (macOS + Windows)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS (Apple Silicon .pkg)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-denoiser
+
+      - name: Run Rust Voice DSP unit tests
+        run: cargo test --release --manifest-path rust-denoiser/Cargo.toml -- --nocapture
+
+      - name: Build Muffle.app, Muffle.driver, and Muffle-Installer.pkg
+        run: make pkg
+
+      - name: Verify code signatures
+        run: |
+          codesign --verify --verbose build/Muffle.app
+          codesign --verify --verbose build/Muffle.driver
+          ls -lh build/Muffle-Installer.pkg
+
+      - name: Upload macOS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Muffle-macOS-arm64
+          path: build/Muffle-Installer.pkg
+
+  build-windows:
+    name: Build Windows (x64 muffle.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+
+      - name: Build muffle.exe (release)
+        working-directory: windows
+        run: cargo build --release
+
+      - name: Package muffle-windows-x64.zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item windows\target\release\muffle.exe dist\muffle.exe
+          Copy-Item windows\README.md dist\README.md
+          Compress-Archive -Path dist\* -DestinationPath muffle-windows-x64.zip -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Muffle-Windows-x64
+          path: muffle-windows-x64.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ build-macos, build-windows ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Muffle-macOS-arm64
+          path: release-assets
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Muffle-Windows-x64
+          path: release-assets
+
+      - name: Create GitHub Release with macOS & Windows binaries
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/Muffle-Installer.pkg
+            release-assets/muffle-windows-x64.zip

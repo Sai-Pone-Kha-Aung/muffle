@@ -1,0 +1,20 @@
+[package]
+name = "muffle-windows"
+version = "0.5.0"
+edition = "2021"
+description = "Muffle — Real-time AI noise cancellation for Windows (DeepFilterNet3 + WASAPI)"
+
+[[bin]]
+name = "muffle"
+path = "src/main.rs"
+
+[dependencies]
+muffle-df = { path = "../rust-denoiser" }
+cpal = "0.15"
+ringbuf = "0.4"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
