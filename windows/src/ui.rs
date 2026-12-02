@@ -219,9 +219,9 @@ impl eframe::App for MuffleWindowsApp {
 
                 // Noise Cancellation & Voice Studio Card
                 let card_stroke = if is_running && self.config.noise_cancellation {
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(2, 124, 254, 115))
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(2, 124, 254, 115))
                 } else {
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(10, 17, 29, 22))
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(10, 17, 29, 22))
                 };
                 egui::Frame::new()
                     .fill(SURFACE_CARD)

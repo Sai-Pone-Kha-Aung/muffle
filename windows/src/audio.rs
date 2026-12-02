@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -189,8 +190,8 @@ impl WindowsAudioEngine {
             .find(|d| d.name().ok().as_deref() == Some(output_name))
             .ok_or_else(|| format!("Output device not found: {output_name}"))?;
 
-        let in_supported = choose_config(&in_device, true)?;
-        let out_supported = choose_config(&out_device, false)?;
+        let in_supported = choose_input_config(&in_device)?;
+        let out_supported = choose_output_config(&out_device)?;
 
         let in_rate = in_supported.sample_rate().0;
         let in_channels = in_supported.channels() as usize;
@@ -198,12 +199,6 @@ impl WindowsAudioEngine {
         let out_channels = out_supported.channels() as usize;
 
         let initial_cfg = self.config.lock().map(|g| g.clone()).unwrap_or_default();
-        let mut denoiser = MfDenoiser::new(
-            initial_cfg.suppression_db,
-            initial_cfg.preset.post_filter_beta(),
-        )?;
-        denoiser.set_vad_gate(initial_cfg.vad_gate, -5.0);
-        denoiser.set_agc(initial_cfg.agc, -18.0);
 
         let in_rb = HeapRb::<f32>::new(RING_CAPACITY);
         let (mut in_prod, mut in_cons) = in_rb.split();
@@ -288,12 +283,30 @@ impl WindowsAudioEngine {
             .map_err(|e| format!("Failed to open output stream: {e}"))?;
 
         // Dedicated DeepFilterNet3 + Voice DSP worker thread
+        // (MfDenoiser uses tract's Rc<Tensor>, so it is constructed and owned on this thread.)
         let worker_running = self.running.clone();
         let worker_cfg = self.config.clone();
         let worker_metrics = self.metrics.clone();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let worker = thread::Builder::new()
             .name("muffle-deepfilternet".into())
             .spawn(move || {
+                let mut denoiser = match MfDenoiser::new(
+                    initial_cfg.suppression_db,
+                    initial_cfg.preset.post_filter_beta(),
+                ) {
+                    Ok(mut d) => {
+                        d.set_vad_gate(initial_cfg.vad_gate, -5.0);
+                        d.set_agc(initial_cfg.agc, -18.0);
+                        let _ = init_tx.send(Ok(()));
+                        d
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+
                 let n = denoiser.frame_size();
                 let mut in_frame = vec![0.0f32; n];
                 let mut out_frame = vec![0.0f32; n];
@@ -370,6 +383,20 @@ impl WindowsAudioEngine {
             })
             .map_err(|e| format!("Failed to spawn DSP worker thread: {e}"))?;
 
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                self.running.store(false, Ordering::Release);
+                let _ = worker.join();
+                return Err(err);
+            }
+            Err(_) => {
+                self.running.store(false, Ordering::Release);
+                let _ = worker.join();
+                return Err("DSP worker thread exited unexpectedly during initialization".into());
+            }
+        }
+
         input_stream
             .play()
             .map_err(|e| format!("Failed to start input stream: {e}"))?;
@@ -402,13 +429,10 @@ impl Drop for WindowsAudioEngine {
     }
 }
 
-fn choose_config(device: &cpal::Device, is_input: bool) -> Result<cpal::SupportedStreamConfig, String> {
-    let ranges = if is_input {
-        device.supported_input_configs()
-    } else {
-        device.supported_output_configs()
-    }
-    .map_err(|e| format!("Failed to query stream configs: {e}"))?;
+fn choose_input_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, String> {
+    let ranges = device
+        .supported_input_configs()
+        .map_err(|e| format!("Failed to query input stream configs: {e}"))?;
 
     let target = SampleRate(TARGET_SAMPLE_RATE);
     for r in ranges {
@@ -420,15 +444,29 @@ fn choose_config(device: &cpal::Device, is_input: bool) -> Result<cpal::Supporte
         }
     }
 
-    if is_input {
-        device
-            .default_input_config()
-            .map_err(|e| format!("No default input config: {e}"))
-    } else {
-        device
-            .default_output_config()
-            .map_err(|e| format!("No default output config: {e}"))
+    device
+        .default_input_config()
+        .map_err(|e| format!("No default input config: {e}"))
+}
+
+fn choose_output_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, String> {
+    let ranges = device
+        .supported_output_configs()
+        .map_err(|e| format!("Failed to query output stream configs: {e}"))?;
+
+    let target = SampleRate(TARGET_SAMPLE_RATE);
+    for r in ranges {
+        if r.sample_format() == SampleFormat::F32
+            && r.min_sample_rate() <= target
+            && r.max_sample_rate() >= target
+        {
+            return Ok(r.with_sample_rate(target));
+        }
     }
+
+    device
+        .default_output_config()
+        .map_err(|e| format!("No default output config: {e}"))
 }
 
 fn rms(samples: &[f32]) -> f32 {
