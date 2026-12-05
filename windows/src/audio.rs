@@ -5,7 +5,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, SampleRate, Stream, StreamConfig};
+use cpal::{FromSample, SampleFormat, SampleRate, SizedSample, Stream, StreamConfig};
 use muffle_df::MfDenoiser;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
@@ -210,77 +210,26 @@ impl WindowsAudioEngine {
         running.store(true, Ordering::Release);
 
         // Input capture stream (real-time callback, zero allocations)
+        let in_format = in_supported.sample_format();
         let in_config: StreamConfig = in_supported.into();
-        let mut in_resample_phase = 0.0f64;
-        let in_step = (in_rate as f64) / (TARGET_SAMPLE_RATE as f64);
-        let input_stream = in_device
-            .build_input_stream(
-                &in_config,
-                move |data: &[f32], _| {
-                    let frames = data.len() / in_channels.max(1);
-                    if in_rate == TARGET_SAMPLE_RATE {
-                        for f in 0..frames {
-                            let mut sum = 0.0f32;
-                            for c in 0..in_channels {
-                                sum += data[f * in_channels + c];
-                            }
-                            let _ = in_prod.try_push(sum / (in_channels as f32));
-                        }
-                    } else {
-                        // Simple linear resampling to 48 kHz
-                        while (in_resample_phase as usize) + 1 < frames {
-                            let idx = in_resample_phase as usize;
-                            let frac = (in_resample_phase - (idx as f64)) as f32;
-                            let s0 = data[idx * in_channels];
-                            let s1 = data[(idx + 1) * in_channels];
-                            let _ = in_prod.try_push(s0 + frac * (s1 - s0));
-                            in_resample_phase += in_step;
-                        }
-                        in_resample_phase -= frames as f64;
-                        if in_resample_phase < 0.0 {
-                            in_resample_phase = 0.0;
-                        }
-                    }
-                },
-                |err| eprintln!("[Muffle] Input stream error: {err}"),
-                None,
-            )
-            .map_err(|e| format!("Failed to open input stream: {e}"))?;
+        let input_stream = match in_format {
+            SampleFormat::F32 => build_input_stream_typed::<f32>(&in_device, &in_config, in_rate, in_channels, in_prod)?,
+            SampleFormat::I16 => build_input_stream_typed::<i16>(&in_device, &in_config, in_rate, in_channels, in_prod)?,
+            SampleFormat::U16 => build_input_stream_typed::<u16>(&in_device, &in_config, in_rate, in_channels, in_prod)?,
+            SampleFormat::I32 => build_input_stream_typed::<i32>(&in_device, &in_config, in_rate, in_channels, in_prod)?,
+            other => return Err(format!("Unsupported input sample format: {other:?}")),
+        };
 
         // Output playback stream (real-time callback, zero allocations)
+        let out_format = out_supported.sample_format();
         let out_config: StreamConfig = out_supported.into();
-        let mut out_resample_phase = 0.0f64;
-        let out_step = (TARGET_SAMPLE_RATE as f64) / (out_rate as f64);
-        let mut last_sample = 0.0f32;
-        let output_stream = out_device
-            .build_output_stream(
-                &out_config,
-                move |data: &mut [f32], _| {
-                    let frames = data.len() / out_channels.max(1);
-                    if out_rate == TARGET_SAMPLE_RATE {
-                        for f in 0..frames {
-                            let s = out_cons.try_pop().unwrap_or(0.0);
-                            for c in 0..out_channels {
-                                data[f * out_channels + c] = s;
-                            }
-                        }
-                    } else {
-                        for f in 0..frames {
-                            while out_resample_phase >= 1.0 {
-                                last_sample = out_cons.try_pop().unwrap_or(0.0);
-                                out_resample_phase -= 1.0;
-                            }
-                            for c in 0..out_channels {
-                                data[f * out_channels + c] = last_sample;
-                            }
-                            out_resample_phase += out_step;
-                        }
-                    }
-                },
-                |err| eprintln!("[Muffle] Output stream error: {err}"),
-                None,
-            )
-            .map_err(|e| format!("Failed to open output stream: {e}"))?;
+        let output_stream = match out_format {
+            SampleFormat::F32 => build_output_stream_typed::<f32>(&out_device, &out_config, out_rate, out_channels, out_cons)?,
+            SampleFormat::I16 => build_output_stream_typed::<i16>(&out_device, &out_config, out_rate, out_channels, out_cons)?,
+            SampleFormat::U16 => build_output_stream_typed::<u16>(&out_device, &out_config, out_rate, out_channels, out_cons)?,
+            SampleFormat::I32 => build_output_stream_typed::<i32>(&out_device, &out_config, out_rate, out_channels, out_cons)?,
+            other => return Err(format!("Unsupported output sample format: {other:?}")),
+        };
 
         // Dedicated DeepFilterNet3 + Voice DSP worker thread
         // (MfDenoiser uses tract's Rc<Tensor>, so it is constructed and owned on this thread.)
@@ -429,7 +378,123 @@ impl Drop for WindowsAudioEngine {
     }
 }
 
+fn build_input_stream_typed<T>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    in_rate: u32,
+    in_channels: usize,
+    mut in_prod: ringbuf::HeapProd<f32>,
+) -> Result<Stream, String>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let ch = in_channels.max(1);
+    let inv_ch = 1.0 / (ch as f32);
+    let in_step = (in_rate as f64) / (TARGET_SAMPLE_RATE as f64);
+    let mut phase = 0.0f64;
+    let mut prev_mono = 0.0f32;
+
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], _| {
+                let frames = data.len() / ch;
+                if frames == 0 {
+                    return;
+                }
+                let mono_at = |f: usize| -> f32 {
+                    let base = f * ch;
+                    let mut sum = 0.0f32;
+                    for c in 0..ch {
+                        sum += f32::from_sample(data[base + c]);
+                    }
+                    sum * inv_ch
+                };
+
+                if in_rate == TARGET_SAMPLE_RATE {
+                    for f in 0..frames {
+                        let _ = in_prod.try_push(mono_at(f));
+                    }
+                } else {
+                    while phase < frames as f64 {
+                        let idx = phase.floor() as isize;
+                        let frac = (phase - idx as f64) as f32;
+                        let s0 = if idx < 0 { prev_mono } else { mono_at(idx as usize) };
+                        let s1 = if (idx + 1) as usize >= frames {
+                            mono_at(frames - 1)
+                        } else {
+                            mono_at((idx + 1) as usize)
+                        };
+                        let _ = in_prod.try_push(s0 + frac * (s1 - s0));
+                        phase += in_step;
+                    }
+                    prev_mono = mono_at(frames - 1);
+                    phase -= frames as f64;
+                }
+            },
+            |err| eprintln!("[Muffle] Input stream error: {err}"),
+            None,
+        )
+        .map_err(|e| format!("Failed to open input stream: {e}"))
+}
+
+fn build_output_stream_typed<T>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    out_rate: u32,
+    out_channels: usize,
+    mut out_cons: ringbuf::HeapCons<f32>,
+) -> Result<Stream, String>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let ch = out_channels.max(1);
+    let out_step = (TARGET_SAMPLE_RATE as f64) / (out_rate as f64);
+    let mut phase = 0.0f64;
+    let mut last_sample = 0.0f32;
+
+    device
+        .build_output_stream(
+            config,
+            move |data: &mut [T], _| {
+                let frames = data.len() / ch;
+                if out_rate == TARGET_SAMPLE_RATE {
+                    for f in 0..frames {
+                        let s = T::from_sample(out_cons.try_pop().unwrap_or(0.0));
+                        let base = f * ch;
+                        for c in 0..ch {
+                            data[base + c] = s;
+                        }
+                    }
+                } else {
+                    for f in 0..frames {
+                        while phase >= 1.0 {
+                            last_sample = out_cons.try_pop().unwrap_or(0.0);
+                            phase -= 1.0;
+                        }
+                        let s = T::from_sample(last_sample);
+                        let base = f * ch;
+                        for c in 0..ch {
+                            data[base + c] = s;
+                        }
+                        phase += out_step;
+                    }
+                }
+            },
+            |err| eprintln!("[Muffle] Output stream error: {err}"),
+            None,
+        )
+        .map_err(|e| format!("Failed to open output stream: {e}"))
+}
+
 fn choose_input_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, String> {
+    // Prefer the device's native WASAPI shared-mode default config (critical for Bluetooth HFP
+    // mics like DJI Mic 2 / AirPods that run at 16 kHz or 24 kHz and reject forced 48 kHz).
+    if let Ok(default_cfg) = device.default_input_config() {
+        return Ok(default_cfg);
+    }
+
     let ranges = device
         .supported_input_configs()
         .map_err(|e| format!("Failed to query input stream configs: {e}"))?;
@@ -444,12 +509,14 @@ fn choose_input_config(device: &cpal::Device) -> Result<cpal::SupportedStreamCon
         }
     }
 
-    device
-        .default_input_config()
-        .map_err(|e| format!("No default input config: {e}"))
+    Err("No compatible input stream config found".into())
 }
 
 fn choose_output_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, String> {
+    if let Ok(default_cfg) = device.default_output_config() {
+        return Ok(default_cfg);
+    }
+
     let ranges = device
         .supported_output_configs()
         .map_err(|e| format!("Failed to query output stream configs: {e}"))?;
@@ -464,9 +531,7 @@ fn choose_output_config(device: &cpal::Device) -> Result<cpal::SupportedStreamCo
         }
     }
 
-    device
-        .default_output_config()
-        .map_err(|e| format!("No default output config: {e}"))
+    Err("No compatible output stream config found".into())
 }
 
 fn rms(samples: &[f32]) -> f32 {

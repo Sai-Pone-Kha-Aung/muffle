@@ -7,7 +7,7 @@ APP_BUNDLE="${BUILD_DIR}/Muffle.app"
 DRIVER_BUNDLE="${BUILD_DIR}/Muffle.driver"
 PKG_WORK="${BUILD_DIR}/pkg-staging"
 OUT_PKG="${BUILD_DIR}/Muffle-Installer.pkg"
-VERSION="0.5.0"
+VERSION="0.5.2"
 
 if [[ ! -d "${APP_BUNDLE}" ]]; then
     echo "Error: ${APP_BUNDLE} not found. Run 'make app' first." >&2

@@ -55,12 +55,18 @@ private struct PipelineConfig {
 final class AudioPipeline {
     private static let sampleRate: Double = 48_000.0
     private static let maxFramesPerSlice: UInt32 = 4096
+    private static let maxInputChannels: Int = 8
     private static let ringCapacity: Int = 16_384 // ~340 ms headroom at 48 kHz
+    private static let converterScratchCapacity: Int = 4096
 
     private var inputUnit: AudioUnit?
     private var outputUnit: AudioUnit?
+    private var audioConverter: AudioConverterRef?
     private var denoiser: OpaquePointer?
     private var frameSize: Int = 480
+    private var inputSampleRate: Double = 48_000.0
+    private var inputChannels: Int = 1
+    private var inputMinFramesForSignal: Int = 480
     private var outputChannels: Int = 2
 
     private var inputRing: OpaquePointer?
@@ -73,8 +79,11 @@ final class AudioPipeline {
     var onDeviceInterrupted: (() -> Void)?
 
     // Pre-allocated scratch buffers (no RT allocations)
+    private var inputRawScratch: UnsafeMutablePointer<Float>
+    private let inputRawScratchCapacity: Int = Int(AudioPipeline.maxFramesPerSlice) * AudioPipeline.maxInputChannels
     private var inputScratch: UnsafeMutablePointer<Float>
     private let inputScratchCapacity: Int = Int(AudioPipeline.maxFramesPerSlice)
+    private var converterScratch: UnsafeMutablePointer<Float>
 
     private var outputScratch: UnsafeMutablePointer<Float>
     private let outputScratchCapacity: Int = Int(AudioPipeline.maxFramesPerSlice)
@@ -114,15 +123,21 @@ final class AudioPipeline {
     }
 
     init() {
+        inputRawScratch = UnsafeMutablePointer<Float>.allocate(capacity: inputRawScratchCapacity)
+        inputRawScratch.initialize(repeating: 0, count: inputRawScratchCapacity)
         inputScratch = UnsafeMutablePointer<Float>.allocate(capacity: inputScratchCapacity)
         inputScratch.initialize(repeating: 0, count: inputScratchCapacity)
+        converterScratch = UnsafeMutablePointer<Float>.allocate(capacity: Self.converterScratchCapacity)
+        converterScratch.initialize(repeating: 0, count: Self.converterScratchCapacity)
         outputScratch = UnsafeMutablePointer<Float>.allocate(capacity: outputScratchCapacity)
         outputScratch.initialize(repeating: 0, count: outputScratchCapacity)
     }
 
     deinit {
         stop()
+        inputRawScratch.deallocate()
         inputScratch.deallocate()
+        converterScratch.deallocate()
         outputScratch.deallocate()
     }
 
@@ -153,6 +168,8 @@ final class AudioPipeline {
 
         do {
             try setupInputUnit(deviceID: inputDeviceID, useVoiceProcessingAEC: echoCancellationEnabled)
+            try setupInputResamplerIfNeeded()
+            inputMinFramesForSignal = max(1, Int(ceil(Double(frameSize) * inputSampleRate / Self.sampleRate)))
             installDeviceHealthListeners(deviceID: inputDeviceID)
 
             switch outputTarget {
@@ -231,6 +248,11 @@ final class AudioPipeline {
             workerThread = nil
         }
 
+        if let conv = audioConverter {
+            AudioConverterDispose(conv)
+            audioConverter = nil
+        }
+
         if let shm = sharedMemory {
             mf_shm_set_app_active(shm, false)
             mf_shm_reset_ring(shm)
@@ -277,18 +299,53 @@ final class AudioPipeline {
         return created
     }
 
-    private func makeFloatFormat(channels: UInt32) -> AudioStreamBasicDescription {
-        AudioStreamBasicDescription(
-            mSampleRate: Self.sampleRate,
+    private func makeFloatFormat(
+        sampleRate: Double = AudioPipeline.sampleRate,
+        channels: UInt32,
+        interleaved: Bool = false
+    ) -> AudioStreamBasicDescription {
+        let flags: AudioFormatFlags = interleaved
+            ? (kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked)
+            : (kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved)
+        let bytesPerFrame: UInt32 = interleaved ? (4 * channels) : 4
+        return AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
             mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
-            mBytesPerPacket: 4,
+            mFormatFlags: flags,
+            mBytesPerPacket: bytesPerFrame,
             mFramesPerPacket: 1,
-            mBytesPerFrame: 4,
+            mBytesPerFrame: bytesPerFrame,
             mChannelsPerFrame: channels,
             mBitsPerChannel: 32,
             mReserved: 0
         )
+    }
+
+    private func setupInputResamplerIfNeeded() throws {
+        if let old = audioConverter {
+            AudioConverterDispose(old)
+            audioConverter = nil
+        }
+        guard abs(inputSampleRate - Self.sampleRate) > 1.0 else { return }
+
+        var inDesc = makeFloatFormat(sampleRate: inputSampleRate, channels: 1, interleaved: true)
+        var outDesc = makeFloatFormat(sampleRate: Self.sampleRate, channels: 1, interleaved: true)
+        var conv: AudioConverterRef?
+        let status = AudioConverterNew(&inDesc, &outDesc, &conv)
+        guard status == noErr, let created = conv else {
+            throw AudioPipelineError.audioUnitConfigFailed(
+                "Input Resampler (\(Int(inputSampleRate))Hz->48kHz)",
+                status
+            )
+        }
+        var quality = kAudioConverterQuality_High
+        _ = AudioConverterSetProperty(
+            created,
+            kAudioConverterSampleRateConverterQuality,
+            UInt32(MemoryLayout<UInt32>.size),
+            &quality
+        )
+        audioConverter = created
     }
 
     private func setupInputUnit(deviceID: AudioDeviceID, useVoiceProcessingAEC: Bool) throws {
@@ -336,7 +393,35 @@ final class AudioPipeline {
             step: "Input MaxFramesPerSlice"
         )
 
-        var format = makeFloatFormat(channels: 1)
+        // Query the device's native hardware format (e.g. 16/24 kHz mono on Bluetooth HFP
+        // like DJI Mic 2 / AirPods, or 48 kHz 2-ch stereo on USB-C DJI Mic).
+        // Input-only AUHAL does not resample mismatched hardware sample rates reliably,
+        // so we capture at the native hardware rate/channels and convert to 48 kHz mono in software.
+        var hwFormat = AudioStreamBasicDescription()
+        var hwSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        let hwStatus = AudioUnitGetProperty(
+            unit,
+            kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Input,
+            1,
+            &hwFormat,
+            &hwSize
+        )
+        let nativeRate = (hwStatus == noErr && hwFormat.mSampleRate > 0) ? hwFormat.mSampleRate : Self.sampleRate
+        let nativeChannels = (hwStatus == noErr && hwFormat.mChannelsPerFrame > 0)
+            ? max(1, min(Self.maxInputChannels, Int(hwFormat.mChannelsPerFrame)))
+            : 1
+
+        let clientRate = useVoiceProcessingAEC ? Self.sampleRate : nativeRate
+        let clientChannels = useVoiceProcessingAEC ? 1 : nativeChannels
+        inputSampleRate = clientRate
+        inputChannels = clientChannels
+
+        var format = makeFloatFormat(
+            sampleRate: clientRate,
+            channels: UInt32(clientChannels),
+            interleaved: true
+        )
         try check(
             AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &format, UInt32(MemoryLayout<AudioStreamBasicDescription>.size)),
             step: "Input StreamFormat"
@@ -416,23 +501,40 @@ final class AudioPipeline {
     ) -> OSStatus {
         guard let unit = inputUnit, let inRing = inputRing else { return noErr }
         let frames = Int(inNumberFrames)
-        guard frames > 0, frames <= inputScratchCapacity else { return noErr }
+        let ch = max(1, min(Self.maxInputChannels, inputChannels))
+        guard frames > 0, frames <= inputScratchCapacity, frames * ch <= inputRawScratchCapacity else {
+            return noErr
+        }
 
         var bufferList = AudioBufferList(
             mNumberBuffers: 1,
             mBuffers: AudioBuffer(
-                mNumberChannels: 1,
-                mDataByteSize: UInt32(frames * MemoryLayout<Float>.size),
-                mData: inputScratch
+                mNumberChannels: UInt32(ch),
+                mDataByteSize: UInt32(frames * ch * MemoryLayout<Float>.size),
+                mData: inputRawScratch
             )
         )
 
         let status = AudioUnitRender(unit, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, &bufferList)
         guard status == noErr else { return status }
 
-        _ = mf_ring_write(inRing, inputScratch, frames)
+        if ch == 1 {
+            _ = mf_ring_write(inRing, inputRawScratch, frames)
+        } else {
+            // Downmix all hardware channels to mono so both TX1 (L) and TX2 (R) are preserved.
+            let invCh = 1.0 / Float(ch)
+            for f in 0..<frames {
+                var sum: Float = 0
+                let base = f * ch
+                for c in 0..<ch {
+                    sum += inputRawScratch[base + c]
+                }
+                inputScratch[f] = sum * invCh
+            }
+            _ = mf_ring_write(inRing, inputScratch, frames)
+        }
 
-        if mf_ring_available_read(inRing) >= frameSize {
+        if mf_ring_available_read(inRing) >= inputMinFramesForSignal {
             inputSemaphore.signal()
         }
         return noErr
@@ -474,7 +576,14 @@ final class AudioPipeline {
         guard let inRing = inputRing, let df = denoiser else { return }
         let shm = sharedMemory
         let outRing = outputRing
+        let conv = audioConverter
+        let inRate = inputSampleRate
         let n = frameSize
+        let minInputNeeded = conv != nil
+            ? max(1, Int(ceil(Double(n) * inRate / Self.sampleRate))) + 32
+            : n
+        let maxInputBacklog = max(minInputNeeded * 8, n * 6)
+        let targetInputBacklog = minInputNeeded * 2
         var inFrame = [Float](repeating: 0, count: n)
         var outFrame = [Float](repeating: 0, count: n)
         let initCfg = configLock.withLock { $0 }
@@ -482,15 +591,53 @@ final class AudioPipeline {
         var lastVad: Bool = initCfg.vadGateEnabled
         var lastAgc: Bool = initCfg.agcEnabled
 
+        var convCtx = InputConverterContext(
+            ring: inRing,
+            scratch: converterScratch,
+            scratchCapacity: Self.converterScratchCapacity
+        )
+
         while isRunning {
             _ = inputSemaphore.wait(timeout: .now() + .milliseconds(50))
             if !isRunning { break }
 
-            while mf_ring_available_read(inRing) >= n && isRunning {
-                let got = inFrame.withUnsafeMutableBufferPointer { buf in
-                    mf_ring_read(inRing, buf.baseAddress, n)
+            while mf_ring_available_read(inRing) >= minInputNeeded && isRunning {
+                let avail = mf_ring_available_read(inRing)
+                if avail > maxInputBacklog {
+                    _ = mf_ring_discard(inRing, avail - targetInputBacklog)
                 }
-                if got < n { break }
+
+                if let conv = conv {
+                    var ioPackets = UInt32(n)
+                    let convStatus = inFrame.withUnsafeMutableBufferPointer { buf -> OSStatus in
+                        var outBufList = AudioBufferList(
+                            mNumberBuffers: 1,
+                            mBuffers: AudioBuffer(
+                                mNumberChannels: 1,
+                                mDataByteSize: UInt32(n * MemoryLayout<Float>.size),
+                                mData: buf.baseAddress
+                            )
+                        )
+                        return withUnsafeMutablePointer(to: &convCtx) { ctxPtr in
+                            AudioConverterFillComplexBuffer(
+                                conv,
+                                inputConverterDataProc,
+                                ctxPtr,
+                                &ioPackets,
+                                &outBufList,
+                                nil
+                            )
+                        }
+                    }
+                    if (convStatus != noErr && convStatus != kConverterNoMoreDataErr) || Int(ioPackets) < n {
+                        break
+                    }
+                } else {
+                    let got = inFrame.withUnsafeMutableBufferPointer { buf in
+                        mf_ring_read(inRing, buf.baseAddress, n)
+                    }
+                    if got < n { break }
+                }
 
                 let cfg = configLock.withLock { $0 }
                 if abs(cfg.attenuationLimitDB - lastAtten) > 0.25 {
@@ -521,7 +668,8 @@ final class AudioPipeline {
                 }
 
                 let outRMS = computeRMS(outFrame)
-                var totalBuffered = mf_ring_available_read(inRing)
+                let inBufferedMs = (Double(mf_ring_available_read(inRing)) / inRate) * 1000.0
+                var outBufferedSamples = 0
 
                 if let shm = shm {
                     let maxQueued = n * 4 // 40 ms cap
@@ -535,7 +683,7 @@ final class AudioPipeline {
                         mf_shm_write(shm, buf.baseAddress, n)
                     }
                     mf_shm_update_heartbeat(shm, mf_shm_now_ns())
-                    totalBuffered += mf_shm_available_read(shm)
+                    outBufferedSamples += mf_shm_available_read(shm)
                 }
 
                 if let outRing = outRing {
@@ -550,11 +698,11 @@ final class AudioPipeline {
                         mf_ring_write(outRing, buf.baseAddress, n)
                     }
                     if shm == nil {
-                        totalBuffered += mf_ring_available_read(outRing)
+                        outBufferedSamples += mf_ring_available_read(outRing)
                     }
                 }
 
-                let latencyMs = (Double(totalBuffered) / Self.sampleRate) * 1000.0
+                let latencyMs = inBufferedMs + (Double(outBufferedSamples) / Self.sampleRate) * 1000.0
                 let removedDB: Float
                 if cfg.noiseCancellationEnabled && inRMS > 1e-5 {
                     let inDB = 20.0 * log10(max(inRMS, 1e-6))
@@ -624,6 +772,40 @@ final class AudioPipeline {
         monitoredInputDeviceID = nil
         deviceHealthListenerBlock = nil
     }
+}
+
+private let kConverterNoMoreDataErr: OSStatus = 0x6E6F_6461 // 'noda'
+
+private struct InputConverterContext {
+    let ring: OpaquePointer
+    let scratch: UnsafeMutablePointer<Float>
+    let scratchCapacity: Int
+}
+
+private func inputConverterDataProc(
+    _: AudioConverterRef,
+    ioNumberDataPackets: UnsafeMutablePointer<UInt32>,
+    ioData: UnsafeMutablePointer<AudioBufferList>,
+    _: UnsafeMutablePointer<UnsafeMutablePointer<AudioStreamPacketDescription>?>?,
+    inUserData: UnsafeMutableRawPointer?
+) -> OSStatus {
+    guard let userData = inUserData else {
+        ioNumberDataPackets.pointee = 0
+        return kConverterNoMoreDataErr
+    }
+    let ctx = userData.assumingMemoryBound(to: InputConverterContext.self).pointee
+    let requested = max(1, min(Int(ioNumberDataPackets.pointee), ctx.scratchCapacity))
+    let got = mf_ring_read(ctx.ring, ctx.scratch, requested)
+    if got <= 0 {
+        ioNumberDataPackets.pointee = 0
+        ioData.pointee.mBuffers.mDataByteSize = 0
+        return kConverterNoMoreDataErr
+    }
+    ioNumberDataPackets.pointee = UInt32(got)
+    ioData.pointee.mBuffers.mNumberChannels = 1
+    ioData.pointee.mBuffers.mDataByteSize = UInt32(got * MemoryLayout<Float>.size)
+    ioData.pointee.mBuffers.mData = UnsafeMutableRawPointer(ctx.scratch)
+    return noErr
 }
 
 private func inputRenderCallback(
