@@ -1,37 +1,114 @@
-# Muffle — Real-Time macOS Noise Cancellation
+<p align="center">
+  <img src="public/logo.svg" alt="Muffle Logo" width="220" />
+</p>
 
-A Krisp-style macOS menu bar app + native Core Audio virtual audio driver (`Muffle.driver`) that removes background noise in real time for **both your microphone and incoming speaker audio** using **DeepFilterNet3** (low-latency 48 kHz model compiled into a native Rust static library via `tract`).
+<h1 align="center">Muffle</h1>
 
-## Architecture (Bidirectional Mic + Speaker)
+<p align="center">
+  <strong>Real-time, 100% local AI noise cancellation for macOS &amp; Windows.</strong><br/>
+  Clean both your <strong>microphone</strong> and <strong>incoming call audio</strong> with <strong>DeepFilterNet3 (48 kHz)</strong> — zero cloud processing.
+</p>
 
+---
+
+## Screenshots
+
+<p align="center">
+  <table>
+    <tr>
+      <td align="center">
+        <img src="public/screenshots/muffle-microphone.png" alt="Muffle Microphone Tab" width="320" /><br/>
+        <sub><strong>Microphone Tab</strong> — Real-time AI noise removal &amp; Voice Studio DSP</sub>
+      </td>
+      <td align="center">
+        <img src="public/screenshots/muffle-speaker.png" alt="Muffle Speaker Tab" width="320" /><br/>
+        <sub><strong>Speaker Tab</strong> — Clean incoming call audio from other callers</sub>
+      </td>
+    </tr>
+  </table>
+</p>
+
+## Highlights
+
+- **Real-Time DeepFilterNet3 (48 kHz)**: Local, on-device Rust DSP engine (`tract`) running at ~0.6 ms per 10 ms frame on Apple Silicon with zero cloud processing.
+- **Native Virtual Audio Driver (`Muffle.driver`, macOS)**: Zero third-party virtual cables — exposes **Muffle Microphone** and **Muffle Speaker** system-wide in Zoom, Google Meet, Discord, Slack, and OBS.
+- **Voice Studio DSP**:
+  - **Voice Profiles**: `Natural`, `Balanced`, and `Crisp` presets.
+  - **Smart Gate (VAD)**: Silences low-level hiss and breathing between sentences.
+  - **Voice Boost (AGC + Soft Limiter)**: Keeps speaking volume consistent without clipping.
+  - **Echo Cancel** _(macOS)_: Reduces speaker bleed when not wearing headphones.
+- **Bluetooth & USB Mic Support**: Captures native hardware sample rates (e.g., 16 kHz / 24 kHz Bluetooth HFP such as DJI Mic 2 / AirPods) with high-quality resampling to 48 kHz and full multi-channel downmixing for stereo USB-C mics.
+- **Smart Everyday UX (macOS)**:
+  - **Auto-Wake & Auto-Sleep**: Sleeps at ~0% CPU when idle, wakes automatically when an app uses Muffle, and sleeps 2.5 s after the call ends.
+  - **Auto-Follow System Devices**: Seamlessly follows AirPods, Bluetooth mics, and USB mics as you connect/disconnect them.
+  - **Test Mic (Hear Yourself)**: Live headphone monitor for instant A/B testing.
+  - **Global Shortcuts**: `⌘⇧N` (toggle noise cancellation) and `⌘⇧M` (start/stop mic).
+  - **Launch at Login** (`SMAppService`) & one-click in-app driver updates.
+- **Windows App (`windows/`)**: Standalone pure-Rust WASAPI app sharing the same DeepFilterNet3 + Voice Studio DSP engine with automatic **VB-Cable** detection.
+
+## Architecture (macOS Bidirectional Mic + Speaker)
+
+```mermaid
+flowchart LR
+    subgraph Outgoing["Outgoing Voice (Microphone)"]
+        direction LR
+        PM["Physical Mic\n(Built-in / USB-C / Bluetooth)"]
+        MA["Muffle.app\n(AudioConverter + DeepFilterNet3 + Voice Studio DSP)"]
+        SM1["SHM Mic Ring\n(/muffle_audio_v2)"]
+        MD1["Muffle.driver\n(Muffle Microphone)"]
+        APP1["Zoom / Meet / Discord / OBS"]
+
+        PM --> MA --> SM1 --> MD1 --> APP1
+    end
+
+    subgraph Incoming["Incoming Call Audio (Speaker)"]
+        direction LR
+        APP2["Zoom / Meet / Discord"]
+        MD2["Muffle.driver\n(Muffle Speaker)"]
+        SM2["SHM Speaker Ring\n(/muffle_audio_v2)"]
+        MA2["Muffle.app\n(DeepFilterNet3 48 kHz)"]
+        SPK["Headphones / Speakers"]
+
+        APP2 --> MD2 --> SM2 --> MA2 --> SPK
+    end
 ```
-OUTGOING VOICE (Microphone):
-Physical Mic ─▶ Muffle.app (DeepFilterNet3) ─▶ SHM Mic Ring (/muffle_audio_v2) ─▶ Muffle.driver ("Muffle Microphone") ─▶ Zoom / Meet
 
-INCOMING CALL AUDIO (Speaker):
-Zoom / Meet ─▶ Muffle.driver ("Muffle Speaker") ─▶ SHM Speaker Ring (/muffle_audio_v2) ─▶ Muffle.app (DeepFilterNet3) ─▶ Headphones / Speakers
-```
+## Installation
 
-## Features
-- **Muffle Microphone**: Virtual 48 kHz Float32 input device for outgoing voice noise cancellation.
-- **Muffle Speaker**: Virtual 48 kHz Float32 stereo output device to remove background noise from other people on your call.
-- **Auto-Wake & Auto-Sleep**: Both mic and speaker pipelines sleep at ~0% CPU when idle, wake automatically when an app uses Muffle Microphone or Muffle Speaker, and sleep 2.5 s after the call ends.
-- **Test Mic (Hear Yourself)**: Live A/B headphone monitor so you can hear DeepFilterNet3 in real time.
-- **Product Polish**: Launch at Login (`SMAppService`), persistent settings (`UserDefaults`), and a double-clickable macOS `.pkg` installer.
+### macOS (Apple Silicon, macOS 14.0+)
 
-## Quick Start
+1. Download **`Muffle-Installer.pkg`** from [GitHub Releases](https://github.com/Sai-Pone-Kha-Aung/muffle/releases).
+2. **Right-click → Open** on `Muffle-Installer.pkg` _(if macOS shows an unverified developer warning, go to **System Settings → Privacy & Security → Open Anyway**)_.
+3. Follow the installer prompts — it installs `/Applications/Muffle.app` and `/Library/Audio/Plug-Ins/HAL/Muffle.driver` automatically.
+4. Open **Muffle** from **Applications**, allow Microphone access, and select **Muffle Microphone** (and optionally **Muffle Speaker**) in Zoom, Google Meet, Discord, Slack, or OBS.
+
+### Windows (Windows 10 / 11 x64)
+
+See [`windows/README.md`](windows/README.md) for Windows setup and VB-Cable routing instructions.
+
+## Build from Source (macOS)
 
 ### Option A: One-Click `.pkg` Installer
+
 ```bash
 make pkg
 open build/Muffle-Installer.pkg
 ```
+
 Installs `/Applications/Muffle.app` and `/Library/Audio/Plug-Ins/HAL/Muffle.driver`, and restarts `coreaudiod` automatically.
 
-### Option B: Developer Install (Local Build)
+### Option B: Developer Install
+
 ```bash
 make install-driver
 make run
 ```
 
-*(To remove the driver: `make uninstall-driver`.)*
+### Uninstall (macOS)
+
+```bash
+sudo rm -rf /Library/Audio/Plug-Ins/HAL/Muffle.driver /Applications/Muffle.app
+sudo launchctl kickstart -kp system/com.apple.audio.coreaudiod
+```
+
+_(Or `make uninstall-driver` to remove only the driver.)_
