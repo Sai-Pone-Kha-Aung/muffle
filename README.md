@@ -33,20 +33,23 @@
 - **Real-Time DeepFilterNet3 (48 kHz)**: Local, on-device Rust DSP engine (`tract`) running at ~0.6 ms per 10 ms frame on Apple Silicon with zero cloud processing.
 - **Native Virtual Audio Driver (`Muffle.driver`, macOS)**: Zero third-party virtual cables — exposes **Muffle Microphone** and **Muffle Speaker** system-wide in Zoom, Google Meet, Discord, Slack, and OBS.
 - **Voice Studio DSP**:
-  - **Voice Profiles**: `Natural`, `Balanced`, and `Crisp` presets.
+  - **Voice Profiles & Broadcast Tone**: `Natural` (transparent 80 Hz HPF), `Balanced`, and `Crisp` presets with studio mud-cut/presence EQ and a dynamic 6.5 kHz split-band de-esser.
   - **Smart Gate (VAD)**: Silences low-level hiss and breathing between sentences without clipping far-field speech.
   - **Distance-Adaptive Voice Boost (AGC + Soft Limiter)**: Keeps your speaking volume steady whether you talk close or lean back from your mic (available on both Microphone & Speaker tabs).
-  - **Room De-Reverb** _(macOS)_: Real-time STFT late-reverberation suppressor that removes hollow room echo in untreated rooms.
-  - **Echo Cancel** _(macOS)_: Reduces speaker bleed when not wearing headphones.
+  - **Focus Voice (Voiceprint BVC & Proximity Gate)** _(macOS)_: Enroll your voice in 5 seconds to suppress other people talking in offices or cafés.
+  - **3-Band Room De-Reverb** _(macOS)_: Frequency-dependent STFT late-reverberation suppressor that removes hollow room echo while keeping consonants airy.
+  - **Full-Band Reference Echo Cancel (AEC)** _(macOS)_: 48 kHz NLMS reference echo cancellation when Muffle Speaker is active (with automatic fallback to Apple VoiceProcessingIO).
 - **Pro Mic, Bluetooth & USB Support**:
   - **Native-Rate Bluetooth & USB Capture**: Captures 16/24 kHz Bluetooth HFP (DJI Mic 2, AirPods) with high-quality resampling to 48 kHz and multi-channel USB/XLR interfaces.
   - **Per-Device Input Channel Picker & Input Gain (`-12` to `+24 dB`)**: Select `Mix All`, `Ch 1 (L)`, `Ch 2 (R)`, or `Ch N` on stereo/XLR mics, with full per-mic saved profiles.
   - **Protect Bluetooth Audio**: Keeps AirPods and Bluetooth headphones in crisp stereo A2DP by preferring USB or built-in mics in Automatic mode.
 - **Smart Everyday UX (macOS)**:
+  - **3-Step Setup Guide (Onboarding)**: Interactive first-launch checklist for Mic Permission, Virtual Driver, and call app routing.
   - **Auto-Wake & Auto-Sleep**: Sleeps at ~0% CPU when idle, wakes automatically when an app uses Muffle, and sleeps 2.5 s after the call ends.
+  - **Auto-Switch by App**: Automatically switches presets for OBS Studio (`Natural`), Zoom / Slack / Teams (`Balanced`), and Discord (`Crisp`).
   - **Auto-Follow System Devices**: Seamlessly follows AirPods, Bluetooth mics, and USB mics as you connect/disconnect them.
   - **Test Mic & 5-Second A/B Recorder**: Live headphone monitor plus an instant **Original ↔ Muffled** A/B playback tester.
-  - **Global Shortcuts**: `⌘⇧N` (toggle noise cancellation), `⌘⇧U` (quick mute with menu bar indicator), and `⌘⇧M` (start/stop mic).
+  - **Custom Global Shortcuts & Push-to-Talk (PTT)**: Customizable `Denoise`, `Quick Mute`, `Start/Stop`, and press-and-hold **Push-to-Talk** hotkeys with a muted menu bar icon indicator.
   - **Launch at Login** (`SMAppService`) & one-click in-app driver updates.
 - **Windows App (`windows/`)**: Standalone pure-Rust WASAPI app sharing the same DeepFilterNet3 + Voice Studio DSP engine with automatic **VB-Cable** detection.
 

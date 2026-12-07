@@ -23,6 +23,14 @@ enum VoiceQualityPreset: String, CaseIterable {
         case .crisp:    return 0.05
         }
     }
+
+    var toneMode: Int {
+        switch self {
+        case .natural:  return 0
+        case .balanced: return 1
+        case .crisp:    return 2
+        }
+    }
 }
 
 enum PipelineRunMode: Equatable {
@@ -48,9 +56,45 @@ struct MicDeviceProfile: Codable, Equatable {
     var vadGateEnabled: Bool = true
     var agcEnabled: Bool = true
     var deReverbEnabled: Bool = false
+    var focusVoiceEnabled: Bool = false
     var echoCancelEnabled: Bool = false
     var inputChannelIndex: Int = -1
     var inputGainDB: Double = 0.0
+
+    init(
+        voicePresetRaw: String = VoiceQualityPreset.balanced.rawValue,
+        suppressionStrengthDB: Double = 100.0,
+        vadGateEnabled: Bool = true,
+        agcEnabled: Bool = true,
+        deReverbEnabled: Bool = false,
+        focusVoiceEnabled: Bool = false,
+        echoCancelEnabled: Bool = false,
+        inputChannelIndex: Int = -1,
+        inputGainDB: Double = 0.0
+    ) {
+        self.voicePresetRaw = voicePresetRaw
+        self.suppressionStrengthDB = suppressionStrengthDB
+        self.vadGateEnabled = vadGateEnabled
+        self.agcEnabled = agcEnabled
+        self.deReverbEnabled = deReverbEnabled
+        self.focusVoiceEnabled = focusVoiceEnabled
+        self.echoCancelEnabled = echoCancelEnabled
+        self.inputChannelIndex = inputChannelIndex
+        self.inputGainDB = inputGainDB
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        voicePresetRaw = try c.decodeIfPresent(String.self, forKey: .voicePresetRaw) ?? VoiceQualityPreset.balanced.rawValue
+        suppressionStrengthDB = try c.decodeIfPresent(Double.self, forKey: .suppressionStrengthDB) ?? 100.0
+        vadGateEnabled = try c.decodeIfPresent(Bool.self, forKey: .vadGateEnabled) ?? true
+        agcEnabled = try c.decodeIfPresent(Bool.self, forKey: .agcEnabled) ?? true
+        deReverbEnabled = try c.decodeIfPresent(Bool.self, forKey: .deReverbEnabled) ?? false
+        focusVoiceEnabled = try c.decodeIfPresent(Bool.self, forKey: .focusVoiceEnabled) ?? false
+        echoCancelEnabled = try c.decodeIfPresent(Bool.self, forKey: .echoCancelEnabled) ?? false
+        inputChannelIndex = try c.decodeIfPresent(Int.self, forKey: .inputChannelIndex) ?? -1
+        inputGainDB = try c.decodeIfPresent(Double.self, forKey: .inputGainDB) ?? 0.0
+    }
 }
 
 @MainActor
@@ -70,11 +114,16 @@ final class MuffleViewModel: ObservableObject {
         static let vadGate = "muffle.vadGateEnabled"
         static let agc = "muffle.agcEnabled"
         static let deReverb = "muffle.deReverbEnabled"
+        static let focusVoice = "muffle.focusVoiceEnabled"
         static let echoCancel = "muffle.echoCancellationEnabled"
         static let inputChannelByDeviceUID = "muffle.inputChannelByDeviceUID"
         static let inputGainByDeviceUID = "muffle.inputGainByDeviceUID"
         static let micProfilesByUID = "muffle.micProfilesByUID"
         static let protectBluetoothAudio = "muffle.protectBluetoothAudio"
+        static let voiceprint = "muffle.speakerVoiceprint"
+        static let hotkeyConfig = "muffle.hotkeyConfig"
+        static let autoAppProfiles = "muffle.autoAppProfilesEnabled"
+        static let onboardingCompleted = "muffle.onboardingCompleted"
     }
 
     static let automaticDeviceTag: AudioDeviceID = 0
@@ -104,6 +153,7 @@ final class MuffleViewModel: ObservableObject {
     }
     @Published var voicePreset: VoiceQualityPreset {
         didSet {
+            micPipeline.voiceToneMode = voicePreset.toneMode
             defaults.set(voicePreset.rawValue, forKey: PrefKey.voicePreset)
             saveActiveMicProfile()
             if !isRestoringDevicePrefs {
@@ -132,11 +182,19 @@ final class MuffleViewModel: ObservableObject {
             saveActiveMicProfile()
         }
     }
+    @Published var isFocusVoiceEnabled: Bool {
+        didSet {
+            micPipeline.focusVoiceEnabled = isFocusVoiceEnabled
+            defaults.set(isFocusVoiceEnabled, forKey: PrefKey.focusVoice)
+            saveActiveMicProfile()
+        }
+    }
     @Published var isEchoCancellationEnabled: Bool {
         didSet {
+            micPipeline.echoCancellationEnabled = isEchoCancellationEnabled
             defaults.set(isEchoCancellationEnabled, forKey: PrefKey.echoCancel)
             saveActiveMicProfile()
-            if !isRestoringDevicePrefs {
+            if !isRestoringDevicePrefs && !referenceAEC.isReferenceActive {
                 restartMicIfRunning()
             }
         }
@@ -173,6 +231,30 @@ final class MuffleViewModel: ObservableObject {
             abRecorder.setPlayCleaned(abPlayCleaned)
         }
     }
+
+    // MARK: - Voiceprint BVC, Hotkeys/PTT, App Profiles & Onboarding
+    @Published var hasEnrolledVoiceprint: Bool = false
+    @Published var isEnrollingVoiceprint: Bool = false
+    @Published var voiceprintEnrollProgress: Double = 0.0
+    @Published var hotkeyConfig: HotkeyConfig {
+        didSet {
+            saveHotkeyConfig()
+            setupGlobalHotkeys()
+            if hotkeyConfig.pushToTalkEnabled {
+                isMicMuted = true
+            }
+        }
+    }
+    @Published var isPushToTalkActive: Bool = false
+    @Published var autoAppProfilesEnabled: Bool {
+        didSet {
+            defaults.set(autoAppProfilesEnabled, forKey: PrefKey.autoAppProfiles)
+            updateAppProfileMonitor()
+        }
+    }
+    @Published var activeAppProfileName: String? = nil
+    @Published var showOnboarding: Bool = false
+    @Published var showShortcutEditor: Bool = false
     @Published var micInputLevel: Float = 0
     @Published var micOutputLevel: Float = 0
     @Published var micEstimatedSNR: Float = 0
@@ -237,8 +319,12 @@ final class MuffleViewModel: ObservableObject {
     private let micPipeline = AudioPipeline()
     private let spkPipeline = SpeakerPipeline()
     private let abRecorder = ABRecorder()
+    private let voiceprintBVC = VoiceprintBVC()
+    private let referenceAEC = ReferenceAEC()
+    private let appProfileMonitor = AppProfileMonitor()
     private let hotkeyManager = HotkeyManager()
     private var abStartedMicTemporarily = false
+    private var voiceprintStartedMicTemporarily = false
     private var shmHandle: OpaquePointer?
 
     private var meterTimer: Timer?
@@ -304,16 +390,38 @@ final class MuffleViewModel: ObservableObject {
         self.isVadGateEnabled = d.object(forKey: PrefKey.vadGate) as? Bool ?? true
         self.isAgcEnabled = d.object(forKey: PrefKey.agc) as? Bool ?? true
         self.isDeReverbEnabled = d.object(forKey: PrefKey.deReverb) as? Bool ?? false
+        self.isFocusVoiceEnabled = d.object(forKey: PrefKey.focusVoice) as? Bool ?? false
         self.isEchoCancellationEnabled = d.object(forKey: PrefKey.echoCancel) as? Bool ?? false
         self.isSpkNoiseCancellationEnabled = d.object(forKey: PrefKey.spkNC) as? Bool ?? true
         self.spkSuppressionStrengthDB = d.object(forKey: PrefKey.spkStrength) as? Double ?? 100.0
         self.isSpkAgcEnabled = d.object(forKey: PrefKey.spkAgc) as? Bool ?? false
         self.protectBluetoothAudio = d.object(forKey: PrefKey.protectBluetoothAudio) as? Bool ?? true
+        self.autoAppProfilesEnabled = d.object(forKey: PrefKey.autoAppProfiles) as? Bool ?? false
+        if let hkData = d.data(forKey: PrefKey.hotkeyConfig),
+           let decodedHK = try? JSONDecoder().decode(HotkeyConfig.self, from: hkData) {
+            self.hotkeyConfig = decodedHK
+        } else {
+            self.hotkeyConfig = HotkeyConfig()
+        }
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        self.showOnboarding = !(d.object(forKey: PrefKey.onboardingCompleted) as? Bool ?? false)
 
         deviceManager.protectBluetoothHeadphoneQuality = protectBluetoothAudio
         micPipeline.abRecorder = abRecorder
+        micPipeline.voiceprintBVC = voiceprintBVC
+        micPipeline.referenceAEC = referenceAEC
+        spkPipeline.referenceAEC = referenceAEC
+
+        if let vpData = d.data(forKey: PrefKey.voiceprint),
+           let savedVP = try? JSONDecoder().decode(SpeakerVoiceprint.self, from: vpData) {
+            voiceprintBVC.currentVoiceprint = savedVP
+            hasEnrolledVoiceprint = true
+        }
+        if hotkeyConfig.pushToTalkEnabled {
+            isMicMuted = true
+        }
         setupABRecorderCallbacks()
+        setupVoiceprintCallbacks()
 
         shmHandle = mf_shm_open(false)
         checkMicPermission()
@@ -328,6 +436,7 @@ final class MuffleViewModel: ObservableObject {
         restoreActiveInputDevicePrefs()
         setupSleepWakeObservers()
         setupGlobalHotkeys()
+        updateAppProfileMonitor()
         startClientWatchTimer()
         refreshDriverHealth()
         updateIdleOrSleepingStates()
@@ -495,6 +604,9 @@ final class MuffleViewModel: ObservableObject {
         micPipeline.vadGateEnabled = isVadGateEnabled
         micPipeline.agcEnabled = isAgcEnabled
         micPipeline.deReverbEnabled = isDeReverbEnabled
+        micPipeline.focusVoiceEnabled = isFocusVoiceEnabled
+        micPipeline.echoCancellationEnabled = isEchoCancellationEnabled
+        micPipeline.voiceToneMode = voicePreset.toneMode
         micPipeline.isMuted = isMicMuted
         micPipeline.inputChannelIndex = selectedInputChannel
         micPipeline.inputGainDB = Float(micInputGainDB)
@@ -522,6 +634,9 @@ final class MuffleViewModel: ObservableObject {
         isMonitoringMic = false
         if abState == .recording {
             abRecorder.stopRecording()
+        }
+        if isEnrollingVoiceprint {
+            cancelVoiceprintEnrollment()
         }
         micPipeline.stop()
         micInputLevel = 0
@@ -689,22 +804,148 @@ final class MuffleViewModel: ObservableObject {
         abState = .idle
     }
 
-    // MARK: - Global Hotkeys & Sleep/Wake Resilience
+    // MARK: - Voiceprint BVC Enrollment
 
-    private func setupGlobalHotkeys() {
-        hotkeyManager.register { [weak self] action in
+    private func setupVoiceprintCallbacks() {
+        voiceprintBVC.onEnrollmentProgress = { [weak self] progress in
+            Task { @MainActor [weak self] in
+                self?.voiceprintEnrollProgress = progress
+            }
+        }
+        voiceprintBVC.onEnrollmentFinished = { [weak self] voiceprint in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                switch action {
-                case .toggleMicNoiseCancellation:
-                    self.isMicNoiseCancellationEnabled.toggle()
-                case .toggleMicStartStop:
-                    self.toggleManualMic()
-                case .toggleMicMute:
-                    self.isMicMuted.toggle()
+                self.isEnrollingVoiceprint = false
+                self.voiceprintEnrollProgress = 0.0
+                if let vp = voiceprint {
+                    self.hasEnrolledVoiceprint = true
+                    if let encoded = try? JSONEncoder().encode(vp) {
+                        self.defaults.set(encoded, forKey: PrefKey.voiceprint)
+                    }
+                    self.isFocusVoiceEnabled = true
+                } else {
+                    self.errorMessage = "Could not detect enough speech during voice enrollment. Please speak normally for 5 seconds."
+                }
+                if self.voiceprintStartedMicTemporarily {
+                    self.voiceprintStartedMicTemporarily = false
+                    if self.micRunMode == .manualActive && !self.isMonitoringMic {
+                        self.stopMic()
+                    }
                 }
             }
         }
+    }
+
+    func toggleVoiceprintEnrollment() {
+        if isEnrollingVoiceprint {
+            cancelVoiceprintEnrollment()
+            return
+        }
+        errorMessage = nil
+        voiceprintEnrollProgress = 0.0
+        isEnrollingVoiceprint = true
+
+        if !isMicRunning {
+            voiceprintStartedMicTemporarily = true
+            startMic(manual: true)
+            guard isMicRunning else {
+                voiceprintStartedMicTemporarily = false
+                isEnrollingVoiceprint = false
+                return
+            }
+        } else {
+            voiceprintStartedMicTemporarily = false
+        }
+        voiceprintBVC.startEnrollment()
+    }
+
+    func cancelVoiceprintEnrollment() {
+        voiceprintBVC.cancelEnrollment()
+        isEnrollingVoiceprint = false
+        voiceprintEnrollProgress = 0.0
+        if voiceprintStartedMicTemporarily {
+            voiceprintStartedMicTemporarily = false
+            if micRunMode == .manualActive && !isMonitoringMic {
+                stopMic()
+            }
+        }
+    }
+
+    func clearVoiceprint() {
+        voiceprintBVC.clearVoiceprint()
+        hasEnrolledVoiceprint = false
+        defaults.removeObject(forKey: PrefKey.voiceprint)
+    }
+
+    // MARK: - Onboarding & App-Specific Auto Profiles
+
+    func dismissOnboarding() {
+        showOnboarding = false
+        defaults.set(true, forKey: PrefKey.onboardingCompleted)
+    }
+
+    private func updateAppProfileMonitor() {
+        if autoAppProfilesEnabled {
+            appProfileMonitor.start { [weak self] rule in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.activeAppProfileName = rule.displayName
+                    if self.voicePreset != rule.recommendedPreset {
+                        self.voicePreset = rule.recommendedPreset
+                    }
+                    if self.isVadGateEnabled != rule.recommendedSmartGate {
+                        self.isVadGateEnabled = rule.recommendedSmartGate
+                    }
+                    if self.isDeReverbEnabled != rule.recommendedDeReverb {
+                        self.isDeReverbEnabled = rule.recommendedDeReverb
+                    }
+                }
+            }
+        } else {
+            appProfileMonitor.stop()
+            activeAppProfileName = nil
+        }
+    }
+
+    private func saveHotkeyConfig() {
+        if let encoded = try? JSONEncoder().encode(hotkeyConfig) {
+            defaults.set(encoded, forKey: PrefKey.hotkeyConfig)
+        }
+    }
+
+    // MARK: - Global Hotkeys & Sleep/Wake Resilience
+
+    private func setupGlobalHotkeys() {
+        hotkeyManager.register(
+            config: hotkeyConfig,
+            onPress: { [weak self] action in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch action {
+                    case .toggleMicNoiseCancellation:
+                        self.isMicNoiseCancellationEnabled.toggle()
+                    case .toggleMicStartStop:
+                        self.toggleManualMic()
+                    case .toggleMicMute:
+                        self.isMicMuted.toggle()
+                    case .pushToTalk:
+                        if self.hotkeyConfig.pushToTalkEnabled {
+                            self.isPushToTalkActive = true
+                            self.isMicMuted = false
+                        }
+                    }
+                }
+            },
+            onRelease: { [weak self] action in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if action == .pushToTalk && self.hotkeyConfig.pushToTalkEnabled {
+                        self.isPushToTalkActive = false
+                        self.isMicMuted = true
+                    }
+                }
+            }
+        )
     }
 
     private func setupSleepWakeObservers() {
@@ -833,6 +1074,7 @@ final class MuffleViewModel: ObservableObject {
             vadGateEnabled: isVadGateEnabled,
             agcEnabled: isAgcEnabled,
             deReverbEnabled: isDeReverbEnabled,
+            focusVoiceEnabled: isFocusVoiceEnabled,
             echoCancelEnabled: isEchoCancellationEnabled,
             inputChannelIndex: selectedInputChannel,
             inputGainDB: micInputGainDB
@@ -860,6 +1102,7 @@ final class MuffleViewModel: ObservableObject {
             isVadGateEnabled = profile.vadGateEnabled
             isAgcEnabled = profile.agcEnabled
             isDeReverbEnabled = profile.deReverbEnabled
+            isFocusVoiceEnabled = profile.focusVoiceEnabled
             isEchoCancellationEnabled = profile.echoCancelEnabled
             selectedInputChannel = (profile.inputChannelIndex >= 0 && profile.inputChannelIndex < maxCh)
                 ? profile.inputChannelIndex

@@ -96,14 +96,32 @@ final class MuffleAppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        Publishers.CombineLatest3(viewModel.$selectedTab, viewModel.$errorMessage, viewModel.$abState)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _, _, _ in
-                DispatchQueue.main.async {
-                    self?.resizePanelKeepingTopPinned()
-                }
+        Publishers.CombineLatest4(
+            viewModel.$selectedTab,
+            viewModel.$errorMessage,
+            viewModel.$abState,
+            viewModel.$showOnboarding
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _, _, _, _ in
+            DispatchQueue.main.async {
+                self?.resizePanelKeepingTopPinned()
             }
-            .store(in: &cancellables)
+        }
+        .store(in: &cancellables)
+
+        Publishers.CombineLatest3(
+            viewModel.$isFocusVoiceEnabled,
+            viewModel.$isEnrollingVoiceprint,
+            viewModel.$showShortcutEditor
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _, _, _ in
+            DispatchQueue.main.async {
+                self?.resizePanelKeepingTopPinned()
+            }
+        }
+        .store(in: &cancellables)
     }
 
     private func resizePanelKeepingTopPinned() {

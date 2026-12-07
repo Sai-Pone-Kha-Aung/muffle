@@ -85,14 +85,32 @@ final class RoomDeReverb {
                 }
                 vDSP_fft_zrip(setup, &split, 1, Self.log2n, FFTDirection(FFT_FORWARD))
 
-                // 3. Spectral late-reverberation suppression (bins 1..<halfSize; preserve DC/Nyquist)
-                let decay: Float = 0.84      // ~180 ms RT60 tail decay
-                let reverbWeight: Float = 0.36
-                let minGain: Float = 0.22    // -13 dB max attenuation (avoids musical artifacts)
+                // 3. 3-band frequency-dependent late-reverberation suppression
+                //    (48 kHz / 1024-pt FFT => 46.875 Hz per bin):
+                //    - Low-mid room boom (bins 3..<15, ~140-700 Hz): stronger decay & weight
+                //    - Core speech (bins 15..<75, ~700-3500 Hz): balanced suppression
+                //    - Air & consonants (bins 75..<512, >3500 Hz): lighter touch to stay natural
                 let eps: Float = 1e-8
-
                 let delayedIdx = historyIndex
+
                 for k in 1..<Self.halfSize {
+                    let decay: Float
+                    let reverbWeight: Float
+                    let minGain: Float
+                    if k < 15 {
+                        decay = 0.88
+                        reverbWeight = 0.44
+                        minGain = 0.18
+                    } else if k < 75 {
+                        decay = 0.84
+                        reverbWeight = 0.36
+                        minGain = 0.24
+                    } else {
+                        decay = 0.74
+                        reverbWeight = 0.22
+                        minGain = 0.40
+                    }
+
                     let re = rPtr[k]
                     let im = iPtr[k]
                     let power = re * re + im * im

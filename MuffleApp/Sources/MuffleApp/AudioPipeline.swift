@@ -51,6 +51,10 @@ private struct PipelineConfig {
     var agcEnabled: Bool = true
     var agcTargetDB: Float = -18.0
     var deReverbEnabled: Bool = false
+    var focusVoiceEnabled: Bool = false
+    var echoCancellationEnabled: Bool = false
+    /// 0 = Natural (HPF only), 1 = Balanced (HPF + gentle EQ/De-Esser), 2 = Crisp (HPF + broadcast EQ/De-Esser)
+    var voiceToneMode: Int = 1
     var isMuted: Bool = false
     /// -1 = Mix All channels; 0..<8 = specific 0-based hardware channel.
     var inputChannelIndex: Int = -1
@@ -96,8 +100,13 @@ final class AudioPipeline {
 
     private let inputSemaphore = DispatchSemaphore(value: 0)
     private var workerThread: Thread?
+    private let hpf80 = HighPassFilter80Hz()
+    private let proximityGate = ProximityVoiceGate()
     private let roomDeReverb = RoomDeReverb()
+    private let voiceConditioner = StudioVoiceConditioner()
     weak var abRecorder: ABRecorder?
+    weak var voiceprintBVC: VoiceprintBVC?
+    weak var referenceAEC: ReferenceAEC?
     private let isRunningLock = OSAllocatedUnfairLock(initialState: false)
     private let configLock = OSAllocatedUnfairLock(initialState: PipelineConfig())
     private let metricsLock = OSAllocatedUnfairLock(initialState: AudioMetrics())
@@ -129,6 +138,21 @@ final class AudioPipeline {
     var deReverbEnabled: Bool {
         get { configLock.withLock { $0.deReverbEnabled } }
         set { configLock.withLock { $0.deReverbEnabled = newValue } }
+    }
+
+    var focusVoiceEnabled: Bool {
+        get { configLock.withLock { $0.focusVoiceEnabled } }
+        set { configLock.withLock { $0.focusVoiceEnabled = newValue } }
+    }
+
+    var echoCancellationEnabled: Bool {
+        get { configLock.withLock { $0.echoCancellationEnabled } }
+        set { configLock.withLock { $0.echoCancellationEnabled = newValue } }
+    }
+
+    var voiceToneMode: Int {
+        get { configLock.withLock { $0.voiceToneMode } }
+        set { configLock.withLock { $0.voiceToneMode = max(0, min(2, newValue)) } }
     }
 
     var isMuted: Bool {
@@ -196,7 +220,10 @@ final class AudioPipeline {
         inputRing = mf_ring_create(Self.ringCapacity)
 
         do {
-            try setupInputUnit(deviceID: inputDeviceID, useVoiceProcessingAEC: echoCancellationEnabled)
+            // If Muffle Speaker is running, use our full-band 48 kHz ReferenceAEC instead of
+            // Apple's VoiceProcessingIO (avoids telephony coloration & preserves stereo mics).
+            let useHardwareVPIO = echoCancellationEnabled && !(referenceAEC?.isReferenceActive ?? false)
+            try setupInputUnit(deviceID: inputDeviceID, useVoiceProcessingAEC: useHardwareVPIO)
             try setupInputResamplerIfNeeded()
             inputMinFramesForSignal = max(1, Int(ceil(Double(frameSize) * inputSampleRate / Self.sampleRate)))
             installDeviceHealthListeners(deviceID: inputDeviceID)
@@ -629,7 +656,12 @@ final class AudioPipeline {
         var currentInputGainLinear: Float = powf(10.0, initCfg.inputGainDB / 20.0)
         var levelerGain: Float = 1.0
         var muteGain: Float = initCfg.isMuted ? 0.0 : 1.0
+        hpf80.reset()
+        proximityGate.reset()
+        voiceprintBVC?.reset()
+        referenceAEC?.reset()
         roomDeReverb.reset()
+        voiceConditioner.reset()
 
         var convCtx = InputConverterContext(
             ring: inRing,
@@ -705,11 +737,31 @@ final class AudioPipeline {
                 let snr: Float
 
                 if cfg.noiseCancellationEnabled {
+                    // 1b. Pre-AI 80 Hz High-Pass Filter (strips desk thumps, plosives & AC rumble)
+                    hpf80.process(&inFrame)
+
+                    // 1b2. Full-band 48 kHz Reference AEC (when Muffle Speaker is active)
+                    if cfg.echoCancellationEnabled {
+                        referenceAEC?.processMicFrame(&inFrame)
+                    }
+
                     snr = inFrame.withUnsafeBufferPointer { inBuf in
                         outFrame.withUnsafeMutableBufferPointer { outBuf in
                             mf_df_process(df, inBuf.baseAddress, outBuf.baseAddress)
                         }
                     }
+
+                    // 1c. Voiceprint BVC (if enrolled) or fallback Adaptive Proximity Gate
+                    let handledByVoiceprint = voiceprintBVC?.process(
+                        &outFrame,
+                        snrDB: snr,
+                        enabled: cfg.focusVoiceEnabled
+                    ) ?? false
+                    if !handledByVoiceprint {
+                        proximityGate.process(&outFrame, snrDB: snr, enabled: cfg.focusVoiceEnabled)
+                    }
+
+                    // 1d. 3-Band Frequency-Dependent Room De-Reverb
                     if cfg.deReverbEnabled {
                         if !lastDeReverb {
                             roomDeReverb.reset()
@@ -717,6 +769,9 @@ final class AudioPipeline {
                         roomDeReverb.process(&outFrame)
                     }
                     lastDeReverb = cfg.deReverbEnabled
+
+                    // 1e. Broadcast Studio Voice Conditioning (subtle EQ + split-band De-Esser)
+                    voiceConditioner.process(&outFrame, mode: cfg.voiceToneMode)
                 } else {
                     outFrame = inFrame
                     snr = 0

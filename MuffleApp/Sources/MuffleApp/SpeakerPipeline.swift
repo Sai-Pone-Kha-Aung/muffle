@@ -31,6 +31,7 @@ final class SpeakerPipeline {
     private let outputScratchCapacity: Int = Int(SpeakerPipeline.maxFramesPerSlice)
 
     private var workerThread: Thread?
+    weak var referenceAEC: ReferenceAEC?
     private let isRunningLock = OSAllocatedUnfairLock(initialState: false)
     private let configLock = OSAllocatedUnfairLock(initialState: SpeakerPipelineConfig())
     private let metricsLock = OSAllocatedUnfairLock(initialState: AudioMetrics())
@@ -93,6 +94,7 @@ final class SpeakerPipeline {
         }
 
         isRunningLock.withLock { $0 = true }
+        referenceAEC?.setReferenceActive(true)
 
         let thread = Thread { [weak self] in
             self?.processingLoop()
@@ -113,6 +115,7 @@ final class SpeakerPipeline {
 
     func stop() {
         isRunningLock.withLock { $0 = false }
+        referenceAEC?.setReferenceActive(false)
 
         if let outUnit = outputUnit {
             AudioOutputUnitStop(outUnit)
@@ -339,6 +342,7 @@ final class SpeakerPipeline {
                 levelerGain = nextLevelerGain
 
                 let outRMS = computeRMS(outFrame)
+                referenceAEC?.pushReferenceFrame(outFrame)
 
                 let maxQueued = n * 6
                 let targetQueued = n * 2

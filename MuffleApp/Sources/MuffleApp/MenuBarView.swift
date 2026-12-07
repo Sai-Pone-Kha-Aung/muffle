@@ -8,6 +8,9 @@ struct MenuBarView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             headerSection
+            if vm.showOnboarding {
+                onboardingCard
+            }
             tabSwitcher
 
             if vm.selectedTab == .microphone {
@@ -236,10 +239,16 @@ struct MenuBarView: View {
                         HStack(spacing: 6) {
                             dspChip(title: "Smart Gate", icon: "waveform.path.ecg", isOn: $vm.isVadGateEnabled)
                             dspChip(title: "Voice Boost", icon: "dial.high", isOn: $vm.isAgcEnabled)
+                            dspChip(title: "Focus Voice", icon: "person.wave.2.fill", isOn: $vm.isFocusVoiceEnabled)
+                                .help("Suppresses distant background voices in offices & cafés")
                         }
                         HStack(spacing: 6) {
                             dspChip(title: "De-Reverb", icon: "building.2", isOn: $vm.isDeReverbEnabled)
                             dspChip(title: "Echo Cancel", icon: "ear.and.waveform", isOn: $vm.isEchoCancellationEnabled)
+                        }
+
+                        if vm.isFocusVoiceEnabled || vm.isEnrollingVoiceprint {
+                            voiceprintEnrollmentBar
                         }
                     }
                 }
@@ -447,6 +456,130 @@ struct MenuBarView: View {
                 }
             }
         }
+    }
+
+    private var onboardingCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Quick Setup (3 Steps)", systemImage: "sparkles")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(MuffleTheme.brandBlue)
+                Spacer()
+                Button("Done") {
+                    vm.dismissOnboarding()
+                }
+                .buttonStyle(.plain)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(MuffleTheme.mutedInk)
+            }
+
+            onboardingStepRow(
+                done: vm.micPermissionGranted,
+                title: "1. Allow Microphone Access",
+                actionTitle: vm.micPermissionGranted ? nil : "Settings",
+                action: { vm.openMicrophonePrivacySettings() }
+            )
+            onboardingStepRow(
+                done: vm.driverHealth == .ready,
+                title: "2. Install Virtual Audio Driver",
+                actionTitle: vm.driverHealth == .ready ? nil : "Install",
+                action: { vm.installOrUpdateDriver() }
+            )
+            onboardingStepRow(
+                done: vm.micActiveClients > 0,
+                title: "3. Pick \"Muffle Microphone\" in Zoom / Meet / OBS",
+                actionTitle: nil,
+                action: {}
+            )
+        }
+        .padding(11)
+        .background(
+            MuffleTheme.brandBlue.opacity(0.08),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(MuffleTheme.brandBlue.opacity(0.25), lineWidth: 1)
+        )
+    }
+
+    private func onboardingStepRow(done: Bool, title: String, actionTitle: String?, action: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: done ? "checkmark.circle.fill" : "circle")
+                .font(.caption2)
+                .foregroundStyle(done ? MuffleTheme.brandBlue : MuffleTheme.mutedInk)
+            Text(title)
+                .font(.caption2.weight(done ? .regular : .medium))
+                .foregroundStyle(done ? MuffleTheme.mutedInk : MuffleTheme.brandInk)
+                .lineLimit(1)
+            Spacer()
+            if let actionTitle {
+                Button(actionTitle, action: action)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .tint(MuffleTheme.brandBlue)
+            }
+        }
+    }
+
+    private var voiceprintEnrollmentBar: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: vm.hasEnrolledVoiceprint ? "person.crop.circle.badge.checkmark" : "waveform.badge.mic")
+                    .font(.caption2)
+                    .foregroundStyle(vm.hasEnrolledVoiceprint ? MuffleTheme.brandBlue : MuffleTheme.mutedInk)
+
+                if vm.isEnrollingVoiceprint {
+                    Text("Speak normally… \(Int(vm.voiceprintEnrollProgress * 100))%")
+                        .font(.caption2.weight(.medium).monospacedDigit())
+                        .foregroundStyle(MuffleTheme.brandBlue)
+                } else if vm.hasEnrolledVoiceprint {
+                    Text("Voiceprint BVC Active")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(MuffleTheme.brandBlue)
+                } else {
+                    Text("Proximity mode (enroll for BVC)")
+                        .font(.caption2)
+                        .foregroundStyle(MuffleTheme.mutedInk)
+                }
+
+                Spacer()
+
+                if vm.isEnrollingVoiceprint {
+                    Button("Cancel") { vm.cancelVoiceprintEnrollment() }
+                        .buttonStyle(.plain)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(MuffleTheme.brandRed)
+                } else {
+                    Button(vm.hasEnrolledVoiceprint ? "Re-enroll" : "Enroll (5s)") {
+                        vm.toggleVoiceprintEnrollment()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    if vm.hasEnrolledVoiceprint {
+                        Button(action: { vm.clearVoiceprint() }) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(MuffleTheme.mutedInk)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Clear enrolled voiceprint")
+                    }
+                }
+            }
+
+            if vm.isEnrollingVoiceprint {
+                ProgressView(value: vm.voiceprintEnrollProgress)
+                    .tint(MuffleTheme.brandBlue)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            MuffleTheme.brandBlue.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
     }
 
     private func abModePill(title: String, isCleaned: Bool) -> some View {
@@ -717,6 +850,26 @@ struct MenuBarView: View {
             .help("Keeps AirPods and Bluetooth headphones in crisp stereo A2DP by preferring USB or built-in mic in Automatic mode.")
 
             HStack {
+                Text("Auto-Switch by App")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(MuffleTheme.brandInk)
+                if let appName = vm.activeAppProfileName {
+                    Text(appName)
+                        .font(.system(size: 9, weight: .semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .foregroundStyle(MuffleTheme.brandBlue)
+                        .background(MuffleTheme.brandBlue.opacity(0.12), in: Capsule())
+                }
+                Spacer()
+                Toggle("", isOn: $vm.autoAppProfilesEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+            }
+            .help("Automatically switches presets for OBS (Natural), Zoom/Meet/Slack (Balanced), and Discord (Crisp).")
+
+            HStack {
                 Text("Launch at Login")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(MuffleTheme.brandInk)
@@ -736,14 +889,62 @@ struct MenuBarView: View {
             Divider()
                 .opacity(0.4)
 
-            HStack {
-                Text("Shortcuts")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(MuffleTheme.mutedInk)
-                Spacer()
-                Text("⌘⇧N Denoise · ⌘⇧U Mute · ⌘⇧M Start")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(MuffleTheme.mutedInk)
+            VStack(alignment: .leading, spacing: 6) {
+                Button(action: { vm.showShortcutEditor.toggle() }) {
+                    HStack {
+                        Text(vm.hotkeyConfig.pushToTalkEnabled ? "Shortcuts · PTT On" : "Shortcuts")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(MuffleTheme.mutedInk)
+                        Spacer()
+                        Text("\(vm.hotkeyConfig.denoise.displayString) · \(vm.hotkeyConfig.mute.displayString) · \(vm.hotkeyConfig.startStop.displayString)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(MuffleTheme.mutedInk)
+                        Image(systemName: vm.showShortcutEditor ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(MuffleTheme.mutedInk)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if vm.showShortcutEditor {
+                    VStack(spacing: 6) {
+                        HStack {
+                            Text("Push-to-Talk (Hold)")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(MuffleTheme.brandInk)
+                            Spacer()
+                            Toggle("", isOn: $vm.hotkeyConfig.pushToTalkEnabled)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                        }
+
+                        shortcutPickerRow(
+                            title: "Denoise",
+                            selection: $vm.hotkeyConfig.denoise,
+                            options: Self.denoiseShortcutOptions
+                        )
+                        shortcutPickerRow(
+                            title: "Quick Mute",
+                            selection: $vm.hotkeyConfig.mute,
+                            options: Self.muteShortcutOptions
+                        )
+                        shortcutPickerRow(
+                            title: "Start / Stop",
+                            selection: $vm.hotkeyConfig.startStop,
+                            options: Self.startStopShortcutOptions
+                        )
+                        if vm.hotkeyConfig.pushToTalkEnabled {
+                            shortcutPickerRow(
+                                title: "Push-to-Talk Key",
+                                selection: $vm.hotkeyConfig.pushToTalk,
+                                options: Self.pttShortcutOptions
+                            )
+                        }
+                    }
+                    .padding(.top, 4)
+                }
             }
         }
         .padding(11)
@@ -763,6 +964,12 @@ struct MenuBarView: View {
             Button("Refresh Devices") {
                 vm.deviceManager.refreshDevices()
                 vm.refreshDriverHealth()
+            }
+            .buttonStyle(.link)
+            .font(.caption)
+
+            Button("Setup Guide") {
+                vm.showOnboarding.toggle()
             }
             .buttonStyle(.link)
             .font(.caption)
@@ -807,9 +1014,62 @@ struct MenuBarView: View {
         }
     }
 
+    private func shortcutPickerRow(
+        title: String,
+        selection: Binding<HotkeyBinding>,
+        options: [HotkeyBinding]
+    ) -> some View {
+        HStack {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(MuffleTheme.mutedInk)
+            Spacer()
+            Picker(title, selection: selection) {
+                ForEach(options, id: \.self) { opt in
+                    Text(opt.displayString).tag(opt)
+                }
+            }
+            .labelsHidden()
+            .controlSize(.mini)
+            .frame(maxWidth: 96)
+        }
+    }
+
+    private static let denoiseShortcutOptions: [HotkeyBinding] = [
+        .defaultDenoise,
+        HotkeyBinding(keyCode: 0x2D, modifiers: 0x0A00), // ⌥⇧N
+        HotkeyBinding(keyCode: 0x02, modifiers: 0x0300), // ⌘⇧D
+        HotkeyBinding(keyCode: 0x7A, modifiers: 0x0000)  // F1
+    ]
+
+    private static let muteShortcutOptions: [HotkeyBinding] = [
+        .defaultMute,
+        HotkeyBinding(keyCode: 0x20, modifiers: 0x0A00), // ⌥⇧U
+        HotkeyBinding(keyCode: 0x2E, modifiers: 0x0A00), // ⌥⇧M
+        HotkeyBinding(keyCode: 0x78, modifiers: 0x0000)  // F2
+    ]
+
+    private static let startStopShortcutOptions: [HotkeyBinding] = [
+        .defaultStartStop,
+        HotkeyBinding(keyCode: 0x01, modifiers: 0x0300), // ⌘⇧S
+        HotkeyBinding(keyCode: 0x63, modifiers: 0x0000)  // F3
+    ]
+
+    private static let pttShortcutOptions: [HotkeyBinding] = [
+        .defaultPTT,                                     // ⌥Space
+        HotkeyBinding(keyCode: 0x31, modifiers: 0x1000), // ⌃Space
+        HotkeyBinding(keyCode: 0x32, modifiers: 0x0800), // ⌥`
+        HotkeyBinding(keyCode: 0x60, modifiers: 0x0000)  // F5
+    ]
+
     private var overallStatusText: String {
+        if vm.selectedTab == .microphone && vm.hotkeyConfig.pushToTalkEnabled {
+            return vm.isPushToTalkActive
+                ? "Talking (PTT)"
+                : "PTT Ready (Hold \(vm.hotkeyConfig.pushToTalk.displayString))"
+        }
         if vm.selectedTab == .microphone && vm.isMicMuted {
-            return "Muted (⌘⇧U)"
+            return "Muted (\(vm.hotkeyConfig.mute.displayString))"
         }
         let mode = vm.selectedTab == .microphone ? vm.micRunMode : vm.spkRunMode
         let ncEnabled = vm.selectedTab == .microphone ? vm.isMicNoiseCancellationEnabled : vm.isSpkNoiseCancellationEnabled
