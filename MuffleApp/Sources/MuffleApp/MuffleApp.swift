@@ -89,9 +89,16 @@ final class MuffleAppDelegate: NSObject, NSApplicationDelegate {
         }
         .store(in: &cancellables)
 
-        Publishers.CombineLatest(viewModel.$selectedTab, viewModel.$errorMessage)
+        viewModel.$isMicMuted
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _, _ in
+            .sink { [weak self] _ in
+                self?.updateMenuBarIcon()
+            }
+            .store(in: &cancellables)
+
+        Publishers.CombineLatest3(viewModel.$selectedTab, viewModel.$errorMessage, viewModel.$abState)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _, _, _ in
                 DispatchQueue.main.async {
                     self?.resizePanelKeepingTopPinned()
                 }
@@ -116,7 +123,11 @@ final class MuffleAppDelegate: NSObject, NSApplicationDelegate {
         let isActive = viewModel.isMicRunning || viewModel.isSpkRunning
         let isDenoising = (viewModel.isMicRunning && viewModel.isMicNoiseCancellationEnabled)
             || (viewModel.isSpkRunning && viewModel.isSpkNoiseCancellationEnabled)
-        button.image = MuffleMenuBarIcon.makeImage(isActive: isActive, isDenoising: isDenoising)
+        button.image = MuffleMenuBarIcon.makeImage(
+            isActive: isActive,
+            isDenoising: isDenoising,
+            isMuted: viewModel.isMicMuted
+        )
     }
 
     @objc private func togglePanel(_ sender: AnyObject?) {

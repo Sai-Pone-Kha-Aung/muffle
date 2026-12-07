@@ -11,6 +11,8 @@ struct AudioDeviceInfo: Identifiable, Hashable {
     let inputChannels: Int
     let outputChannels: Int
     let nominalSampleRate: Double
+    let isBluetooth: Bool
+    let isBuiltIn: Bool
 
     var isMuffleMic: Bool {
         uid == Self.muffleMicUID || name == "Muffle Microphone"
@@ -48,6 +50,15 @@ final class AudioDeviceManager: ObservableObject {
     @Published private(set) var hasMuffleSpeakerDriver: Bool = false
     @Published private(set) var systemDefaultPhysicalInputID: AudioDeviceID?
     @Published private(set) var systemDefaultPhysicalOutputID: AudioDeviceID?
+    @Published private(set) var isProtectingBluetoothOutput: Bool = false
+
+    var protectBluetoothHeadphoneQuality: Bool = true {
+        didSet {
+            if oldValue != protectBluetoothHeadphoneQuality {
+                refreshDevices()
+            }
+        }
+    }
 
     var hasMuffleDriver: Bool {
         hasMuffleMicDriver
@@ -107,9 +118,15 @@ final class AudioDeviceManager: ObservableObject {
                   let uid = getStringProperty(deviceID: id, selector: kAudioDevicePropertyDeviceUID) else {
                 continue
             }
+            if isHiddenSystemDevice(deviceID: id, name: name, uid: uid) {
+                continue
+            }
             let inCh = getChannelCount(deviceID: id, scope: kAudioDevicePropertyScopeInput)
             let outCh = getChannelCount(deviceID: id, scope: kAudioDevicePropertyScopeOutput)
             let sr = getNominalSampleRate(deviceID: id)
+            let transport = getTransportType(deviceID: id)
+            let isBT = (transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE)
+            let isBuiltIn = (transport == kAudioDeviceTransportTypeBuiltIn)
 
             let info = AudioDeviceInfo(
                 id: id,
@@ -117,7 +134,9 @@ final class AudioDeviceManager: ObservableObject {
                 name: name,
                 inputChannels: inCh,
                 outputChannels: outCh,
-                nominalSampleRate: sr
+                nominalSampleRate: sr,
+                isBluetooth: isBT,
+                isBuiltIn: isBuiltIn
             )
 
             if info.isMuffleMic {
@@ -146,8 +165,13 @@ final class AudioDeviceManager: ObservableObject {
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
 
-        let resolvedDefaultIn = resolvePhysicalDefault(rawDefaultID: defaultInputDeviceID(), candidates: inputs)
         let resolvedDefaultOut = resolvePhysicalDefault(rawDefaultID: defaultOutputDeviceID(), candidates: outputs)
+        let defaultOutIsBT = outputs.first(where: { $0.id == resolvedDefaultOut })?.isBluetooth ?? false
+        let (resolvedDefaultIn, btProtected) = resolvePhysicalInputDefault(
+            rawDefaultID: defaultInputDeviceID(),
+            candidates: inputs,
+            defaultOutputIsBluetooth: defaultOutIsBT
+        )
 
         DispatchQueue.main.async {
             self.inputDevices = inputs
@@ -156,7 +180,33 @@ final class AudioDeviceManager: ObservableObject {
             self.hasMuffleSpeakerDriver = foundSpeaker
             self.systemDefaultPhysicalInputID = resolvedDefaultIn
             self.systemDefaultPhysicalOutputID = resolvedDefaultOut
+            self.isProtectingBluetoothOutput = btProtected
         }
+    }
+
+    private func resolvePhysicalInputDefault(
+        rawDefaultID: AudioDeviceID?,
+        candidates: [AudioDeviceInfo],
+        defaultOutputIsBluetooth: Bool
+    ) -> (AudioDeviceID?, Bool) {
+        let physical = candidates.filter { !$0.isLikelyVirtual }
+        if let raw = rawDefaultID,
+           let match = physical.first(where: { $0.id == raw }) {
+            // If both default input and output are Bluetooth (e.g. AirPods / Sony WH-1000XM5)
+            // and protection is enabled, prefer a non-BT physical mic (USB first, then built-in)
+            // so headphones stay in crisp stereo A2DP instead of collapsing to 16 kHz HFP.
+            if protectBluetoothHeadphoneQuality && defaultOutputIsBluetooth && match.isBluetooth {
+                let nonBT = physical.filter { !$0.isBluetooth }
+                if let externalNonBT = nonBT.first(where: { !$0.isBuiltIn }) {
+                    return (externalNonBT.id, true)
+                }
+                if let builtIn = nonBT.first {
+                    return (builtIn.id, true)
+                }
+            }
+            return (match.id, false)
+        }
+        return (physical.first?.id ?? candidates.first?.id, false)
     }
 
     private func resolvePhysicalDefault(rawDefaultID: AudioDeviceID?, candidates: [AudioDeviceInfo]) -> AudioDeviceID? {
@@ -249,6 +299,33 @@ final class AudioDeviceManager: ObservableObject {
         var size = UInt32(MemoryLayout<Float64>.size)
         _ = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &rate)
         return rate
+    }
+
+    private func getTransportType(deviceID: AudioDeviceID) -> UInt32 {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        _ = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &transport)
+        return transport
+    }
+
+    private func isHiddenSystemDevice(deviceID: AudioDeviceID, name: String, uid: String) -> Bool {
+        if name.hasPrefix("CADefaultDeviceAggregate") || uid.hasPrefix("CADefaultDeviceAggregate") {
+            return true
+        }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyIsHidden,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var hidden: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &hidden)
+        return status == noErr && hidden != 0
     }
 
     // MARK: - System Device & Default Listeners

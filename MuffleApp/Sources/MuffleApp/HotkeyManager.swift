@@ -7,6 +7,7 @@ final class HotkeyManager {
     enum Action: UInt32 {
         case toggleMicNoiseCancellation = 1 // Cmd + Shift + N
         case toggleMicStartStop         = 2 // Cmd + Shift + M
+        case toggleMicMute              = 3 // Cmd + Shift + U
     }
 
     private static let signature: OSType = 0x4D554646 // 'MUFF'
@@ -42,6 +43,8 @@ final class HotkeyManager {
         registerKey(keyCode: UInt32(kVK_ANSI_N), modifiers: UInt32(cmdKey | shiftKey), id: Action.toggleMicNoiseCancellation.rawValue)
         // Cmd + Shift + M (kVK_ANSI_M = 0x2E)
         registerKey(keyCode: UInt32(kVK_ANSI_M), modifiers: UInt32(cmdKey | shiftKey), id: Action.toggleMicStartStop.rawValue)
+        // Cmd + Shift + U (kVK_ANSI_U = 0x20)
+        registerKey(keyCode: UInt32(kVK_ANSI_U), modifiers: UInt32(cmdKey | shiftKey), id: Action.toggleMicMute.rawValue)
     }
 
     func unregister() {

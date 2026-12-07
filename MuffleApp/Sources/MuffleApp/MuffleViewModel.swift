@@ -42,6 +42,17 @@ enum DriverHealthStatus: Equatable {
     case notInstalled
 }
 
+struct MicDeviceProfile: Codable, Equatable {
+    var voicePresetRaw: String = VoiceQualityPreset.balanced.rawValue
+    var suppressionStrengthDB: Double = 100.0
+    var vadGateEnabled: Bool = true
+    var agcEnabled: Bool = true
+    var deReverbEnabled: Bool = false
+    var echoCancelEnabled: Bool = false
+    var inputChannelIndex: Int = -1
+    var inputGainDB: Double = 0.0
+}
+
 @MainActor
 final class MuffleViewModel: ObservableObject {
     private enum PrefKey {
@@ -50,6 +61,7 @@ final class MuffleViewModel: ObservableObject {
         static let micStrength = "muffle.micSuppressionStrengthDB"
         static let spkNC = "muffle.spkNoiseCancellationEnabled"
         static let spkStrength = "muffle.spkSuppressionStrengthDB"
+        static let spkAgc = "muffle.spkAgcEnabled"
         static let inputUID = "muffle.selectedInputUID"
         static let outputUID = "muffle.selectedOutputUID"
         static let followSystemInput = "muffle.followSystemInput"
@@ -57,7 +69,12 @@ final class MuffleViewModel: ObservableObject {
         static let voicePreset = "muffle.voicePreset"
         static let vadGate = "muffle.vadGateEnabled"
         static let agc = "muffle.agcEnabled"
+        static let deReverb = "muffle.deReverbEnabled"
         static let echoCancel = "muffle.echoCancellationEnabled"
+        static let inputChannelByDeviceUID = "muffle.inputChannelByDeviceUID"
+        static let inputGainByDeviceUID = "muffle.inputGainByDeviceUID"
+        static let micProfilesByUID = "muffle.micProfilesByUID"
+        static let protectBluetoothAudio = "muffle.protectBluetoothAudio"
     }
 
     static let automaticDeviceTag: AudioDeviceID = 0
@@ -82,33 +99,80 @@ final class MuffleViewModel: ObservableObject {
         didSet {
             micPipeline.attenuationLimitDB = Float(micSuppressionStrengthDB)
             defaults.set(micSuppressionStrengthDB, forKey: PrefKey.micStrength)
+            saveActiveMicProfile()
         }
     }
     @Published var voicePreset: VoiceQualityPreset {
         didSet {
             defaults.set(voicePreset.rawValue, forKey: PrefKey.voicePreset)
-            restartMicIfRunning()
+            saveActiveMicProfile()
+            if !isRestoringDevicePrefs {
+                restartMicIfRunning()
+            }
         }
     }
     @Published var isVadGateEnabled: Bool {
         didSet {
             micPipeline.vadGateEnabled = isVadGateEnabled
             defaults.set(isVadGateEnabled, forKey: PrefKey.vadGate)
+            saveActiveMicProfile()
         }
     }
     @Published var isAgcEnabled: Bool {
         didSet {
             micPipeline.agcEnabled = isAgcEnabled
             defaults.set(isAgcEnabled, forKey: PrefKey.agc)
+            saveActiveMicProfile()
+        }
+    }
+    @Published var isDeReverbEnabled: Bool {
+        didSet {
+            micPipeline.deReverbEnabled = isDeReverbEnabled
+            defaults.set(isDeReverbEnabled, forKey: PrefKey.deReverb)
+            saveActiveMicProfile()
         }
     }
     @Published var isEchoCancellationEnabled: Bool {
         didSet {
             defaults.set(isEchoCancellationEnabled, forKey: PrefKey.echoCancel)
-            restartMicIfRunning()
+            saveActiveMicProfile()
+            if !isRestoringDevicePrefs {
+                restartMicIfRunning()
+            }
+        }
+    }
+    @Published var isMicMuted: Bool = false {
+        didSet {
+            micPipeline.isMuted = isMicMuted
+        }
+    }
+    /// -1 = Mix All channels; 0..<8 = specific 0-based hardware channel for the active mic.
+    @Published var selectedInputChannel: Int = -1 {
+        didSet {
+            micPipeline.inputChannelIndex = selectedInputChannel
+            saveActiveMicProfile()
+        }
+    }
+    /// Pre-denoiser digital input gain in dB (-12...+24), saved per active mic UID.
+    @Published var micInputGainDB: Double = 0.0 {
+        didSet {
+            let clamped = max(-12.0, min(24.0, micInputGainDB))
+            if clamped != micInputGainDB {
+                micInputGainDB = clamped
+                return
+            }
+            micPipeline.inputGainDB = Float(clamped)
+            saveActiveMicProfile()
         }
     }
     @Published var isMonitoringMic: Bool = false
+    @Published var abState: ABRecorderState = .idle
+    @Published var abRecordingProgress: Double = 0.0
+    @Published var abPlayCleaned: Bool = true {
+        didSet {
+            abRecorder.setPlayCleaned(abPlayCleaned)
+        }
+    }
     @Published var micInputLevel: Float = 0
     @Published var micOutputLevel: Float = 0
     @Published var micEstimatedSNR: Float = 0
@@ -130,6 +194,12 @@ final class MuffleViewModel: ObservableObject {
             defaults.set(spkSuppressionStrengthDB, forKey: PrefKey.spkStrength)
         }
     }
+    @Published var isSpkAgcEnabled: Bool {
+        didSet {
+            spkPipeline.agcEnabled = isSpkAgcEnabled
+            defaults.set(isSpkAgcEnabled, forKey: PrefKey.spkAgc)
+        }
+    }
     @Published var spkInputLevel: Float = 0
     @Published var spkOutputLevel: Float = 0
     @Published var spkEstimatedSNR: Float = 0
@@ -144,6 +214,12 @@ final class MuffleViewModel: ObservableObject {
         }
     }
     @Published var launchAtLogin: Bool = false
+    @Published var protectBluetoothAudio: Bool {
+        didSet {
+            defaults.set(protectBluetoothAudio, forKey: PrefKey.protectBluetoothAudio)
+            deviceManager.protectBluetoothHeadphoneQuality = protectBluetoothAudio
+        }
+    }
 
     /// 0 (`automaticDeviceTag`) means "Automatic (Follow System Default)".
     @Published var inputPickerSelection: AudioDeviceID = 0 {
@@ -160,7 +236,9 @@ final class MuffleViewModel: ObservableObject {
     private let defaults = UserDefaults.standard
     private let micPipeline = AudioPipeline()
     private let spkPipeline = SpeakerPipeline()
+    private let abRecorder = ABRecorder()
     private let hotkeyManager = HotkeyManager()
+    private var abStartedMicTemporarily = false
     private var shmHandle: OpaquePointer?
 
     private var meterTimer: Timer?
@@ -173,6 +251,7 @@ final class MuffleViewModel: ObservableObject {
     // Sleep/Wake resume memory
     private var resumeMicManualAfterWake = false
     private var resumeSpkManualAfterWake = false
+    private var isRestoringDevicePrefs = false
 
     var isMicRunning: Bool { micRunMode.isRunning }
     var isSpkRunning: Bool { spkRunMode.isRunning }
@@ -195,12 +274,17 @@ final class MuffleViewModel: ObservableObject {
         return outputPickerSelection
     }
 
+    var activeInputDevice: AudioDeviceInfo? {
+        guard let id = resolvedInputDeviceID else { return nil }
+        return deviceManager.inputDevices.first(where: { $0.id == id })
+    }
+
+    var activeInputChannelCount: Int {
+        min(8, max(1, activeInputDevice?.inputChannels ?? 1))
+    }
+
     var activeInputDeviceName: String {
-        guard let id = resolvedInputDeviceID,
-              let dev = deviceManager.inputDevices.first(where: { $0.id == id }) else {
-            return "None"
-        }
-        return dev.name
+        activeInputDevice?.name ?? "None"
     }
 
     var activeOutputDeviceName: String {
@@ -218,11 +302,18 @@ final class MuffleViewModel: ObservableObject {
         self.micSuppressionStrengthDB = d.object(forKey: PrefKey.micStrength) as? Double ?? 100.0
         self.voicePreset = VoiceQualityPreset(rawValue: d.string(forKey: PrefKey.voicePreset) ?? "") ?? .balanced
         self.isVadGateEnabled = d.object(forKey: PrefKey.vadGate) as? Bool ?? true
-        self.isAgcEnabled = d.object(forKey: PrefKey.agc) as? Bool ?? false
+        self.isAgcEnabled = d.object(forKey: PrefKey.agc) as? Bool ?? true
+        self.isDeReverbEnabled = d.object(forKey: PrefKey.deReverb) as? Bool ?? false
         self.isEchoCancellationEnabled = d.object(forKey: PrefKey.echoCancel) as? Bool ?? false
         self.isSpkNoiseCancellationEnabled = d.object(forKey: PrefKey.spkNC) as? Bool ?? true
         self.spkSuppressionStrengthDB = d.object(forKey: PrefKey.spkStrength) as? Double ?? 100.0
+        self.isSpkAgcEnabled = d.object(forKey: PrefKey.spkAgc) as? Bool ?? false
+        self.protectBluetoothAudio = d.object(forKey: PrefKey.protectBluetoothAudio) as? Bool ?? true
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+
+        deviceManager.protectBluetoothHeadphoneQuality = protectBluetoothAudio
+        micPipeline.abRecorder = abRecorder
+        setupABRecorderCallbacks()
 
         shmHandle = mf_shm_open(false)
         checkMicPermission()
@@ -234,6 +325,7 @@ final class MuffleViewModel: ObservableObject {
         }
 
         setupDeviceSubscriptions()
+        restoreActiveInputDevicePrefs()
         setupSleepWakeObservers()
         setupGlobalHotkeys()
         startClientWatchTimer()
@@ -402,6 +494,10 @@ final class MuffleViewModel: ObservableObject {
         micPipeline.attenuationLimitDB = Float(micSuppressionStrengthDB)
         micPipeline.vadGateEnabled = isVadGateEnabled
         micPipeline.agcEnabled = isAgcEnabled
+        micPipeline.deReverbEnabled = isDeReverbEnabled
+        micPipeline.isMuted = isMicMuted
+        micPipeline.inputChannelIndex = selectedInputChannel
+        micPipeline.inputGainDB = Float(micInputGainDB)
 
         do {
             try micPipeline.start(
@@ -424,6 +520,9 @@ final class MuffleViewModel: ObservableObject {
         micSleepGraceWorkItem?.cancel()
         micSleepGraceWorkItem = nil
         isMonitoringMic = false
+        if abState == .recording {
+            abRecorder.stopRecording()
+        }
         micPipeline.stop()
         micInputLevel = 0
         micOutputLevel = 0
@@ -440,6 +539,12 @@ final class MuffleViewModel: ObservableObject {
     }
 
     // MARK: - Speaker Controls
+
+    func openMicrophonePrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
+        }
+    }
 
     func toggleManualSpeaker() {
         if isSpkRunning {
@@ -471,6 +576,7 @@ final class MuffleViewModel: ObservableObject {
         let ch = deviceManager.outputDevices.first(where: { $0.id == outID })?.outputChannels ?? 2
         spkPipeline.noiseCancellationEnabled = isSpkNoiseCancellationEnabled
         spkPipeline.attenuationLimitDB = Float(spkSuppressionStrengthDB)
+        spkPipeline.agcEnabled = isSpkAgcEnabled
 
         do {
             try spkPipeline.start(shm: shm, outputDeviceID: outID, outputChannelCount: ch)
@@ -505,6 +611,84 @@ final class MuffleViewModel: ObservableObject {
         stopSpeaker()
     }
 
+    // MARK: - 5-Second Before / After A/B Recorder
+
+    private func setupABRecorderCallbacks() {
+        abRecorder.onRecordingProgress = { [weak self] progress in
+            Task { @MainActor [weak self] in
+                self?.abRecordingProgress = progress
+            }
+        }
+        abRecorder.onRecordingFinished = { [weak self] hasData in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.abRecordingProgress = hasData ? 1.0 : 0.0
+                self.abState = hasData ? .ready : .idle
+                if self.abStartedMicTemporarily {
+                    self.abStartedMicTemporarily = false
+                    if self.micRunMode == .manualActive && !self.isMonitoringMic {
+                        self.stopMic()
+                    }
+                }
+            }
+        }
+        abRecorder.onPlaybackFinished = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.abState == .playing {
+                    self.abState = self.abRecorder.hasRecording ? .ready : .idle
+                }
+            }
+        }
+    }
+
+    func toggleABRecording() {
+        if abState == .recording {
+            abRecorder.stopRecording()
+            return
+        }
+
+        abRecorder.stopPlayback()
+        abRecordingProgress = 0.0
+        abState = .recording
+
+        if !isMicRunning {
+            abStartedMicTemporarily = true
+            startMic(manual: true)
+            guard isMicRunning else {
+                abStartedMicTemporarily = false
+                abState = .idle
+                return
+            }
+        } else {
+            abStartedMicTemporarily = false
+        }
+
+        abRecorder.startRecording()
+    }
+
+    func toggleABPlayback() {
+        if abState == .playing {
+            abRecorder.stopPlayback()
+            abState = abRecorder.hasRecording ? .ready : .idle
+            return
+        }
+        guard abRecorder.hasRecording else { return }
+        do {
+            try abRecorder.play(cleaned: abPlayCleaned)
+            abState = .playing
+        } catch {
+            errorMessage = "Could not play A/B sample: \(error.localizedDescription)"
+            abState = .ready
+        }
+    }
+
+    func clearABRecording() {
+        abRecorder.clear()
+        abRecordingProgress = 0.0
+        abState = .idle
+    }
+
     // MARK: - Global Hotkeys & Sleep/Wake Resilience
 
     private func setupGlobalHotkeys() {
@@ -516,6 +700,8 @@ final class MuffleViewModel: ObservableObject {
                     self.isMicNoiseCancellationEnabled.toggle()
                 case .toggleMicStartStop:
                     self.toggleManualMic()
+                case .toggleMicMute:
+                    self.isMicMuted.toggle()
                 }
             }
         }
@@ -626,7 +812,70 @@ final class MuffleViewModel: ObservableObject {
                 defaults.set(dev.uid, forKey: PrefKey.inputUID)
             }
         }
+        restoreActiveInputDevicePrefs()
         restartMicIfRunning()
+    }
+
+    private func loadMicProfiles() -> [String: MicDeviceProfile] {
+        guard let data = defaults.data(forKey: PrefKey.micProfilesByUID),
+              let decoded = try? JSONDecoder().decode([String: MicDeviceProfile].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func saveActiveMicProfile() {
+        guard !isRestoringDevicePrefs, let uid = activeInputDevice?.uid else { return }
+        var profiles = loadMicProfiles()
+        profiles[uid] = MicDeviceProfile(
+            voicePresetRaw: voicePreset.rawValue,
+            suppressionStrengthDB: micSuppressionStrengthDB,
+            vadGateEnabled: isVadGateEnabled,
+            agcEnabled: isAgcEnabled,
+            deReverbEnabled: isDeReverbEnabled,
+            echoCancelEnabled: isEchoCancellationEnabled,
+            inputChannelIndex: selectedInputChannel,
+            inputGainDB: micInputGainDB
+        )
+        if let encoded = try? JSONEncoder().encode(profiles) {
+            defaults.set(encoded, forKey: PrefKey.micProfilesByUID)
+        }
+    }
+
+    private func restoreActiveInputDevicePrefs() {
+        isRestoringDevicePrefs = true
+        defer { isRestoringDevicePrefs = false }
+
+        guard let dev = activeInputDevice else {
+            selectedInputChannel = -1
+            micInputGainDB = 0.0
+            return
+        }
+
+        let maxCh = min(8, max(1, dev.inputChannels))
+        let profiles = loadMicProfiles()
+        if let profile = profiles[dev.uid] {
+            voicePreset = VoiceQualityPreset(rawValue: profile.voicePresetRaw) ?? .balanced
+            micSuppressionStrengthDB = profile.suppressionStrengthDB
+            isVadGateEnabled = profile.vadGateEnabled
+            isAgcEnabled = profile.agcEnabled
+            isDeReverbEnabled = profile.deReverbEnabled
+            isEchoCancellationEnabled = profile.echoCancelEnabled
+            selectedInputChannel = (profile.inputChannelIndex >= 0 && profile.inputChannelIndex < maxCh)
+                ? profile.inputChannelIndex
+                : -1
+            micInputGainDB = max(-12.0, min(24.0, profile.inputGainDB))
+            return
+        }
+
+        // Migrate legacy per-device channel/gain maps if no full profile exists yet
+        let chMap = defaults.dictionary(forKey: PrefKey.inputChannelByDeviceUID) as? [String: Int] ?? [:]
+        let savedCh = chMap[dev.uid] ?? -1
+        selectedInputChannel = (savedCh >= 0 && savedCh < maxCh) ? savedCh : -1
+
+        let gainMap = defaults.dictionary(forKey: PrefKey.inputGainByDeviceUID) as? [String: Double] ?? [:]
+        let savedGain = gainMap[dev.uid] ?? 0.0
+        micInputGainDB = max(-12.0, min(24.0, savedGain))
     }
 
     private func handleOutputSelectionChanged() {
@@ -647,9 +896,12 @@ final class MuffleViewModel: ObservableObject {
         if follow {
             if inputPickerSelection != Self.automaticDeviceTag {
                 inputPickerSelection = Self.automaticDeviceTag
-            } else if isMicRunning {
-                // Default system input changed (e.g., AirPods connected) — switch seamlessly!
-                restartMicIfRunning()
+            } else {
+                restoreActiveInputDevicePrefs()
+                if isMicRunning {
+                    // Default system input changed (e.g., AirPods connected) — switch seamlessly!
+                    restartMicIfRunning()
+                }
             }
             return
         }
@@ -661,6 +913,8 @@ final class MuffleViewModel: ObservableObject {
             } else {
                 inputPickerSelection = Self.automaticDeviceTag
             }
+        } else {
+            restoreActiveInputDevicePrefs()
         }
     }
 

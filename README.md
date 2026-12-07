@@ -34,15 +34,19 @@
 - **Native Virtual Audio Driver (`Muffle.driver`, macOS)**: Zero third-party virtual cables — exposes **Muffle Microphone** and **Muffle Speaker** system-wide in Zoom, Google Meet, Discord, Slack, and OBS.
 - **Voice Studio DSP**:
   - **Voice Profiles**: `Natural`, `Balanced`, and `Crisp` presets.
-  - **Smart Gate (VAD)**: Silences low-level hiss and breathing between sentences.
-  - **Voice Boost (AGC + Soft Limiter)**: Keeps speaking volume consistent without clipping.
+  - **Smart Gate (VAD)**: Silences low-level hiss and breathing between sentences without clipping far-field speech.
+  - **Distance-Adaptive Voice Boost (AGC + Soft Limiter)**: Keeps your speaking volume steady whether you talk close or lean back from your mic (available on both Microphone & Speaker tabs).
+  - **Room De-Reverb** _(macOS)_: Real-time STFT late-reverberation suppressor that removes hollow room echo in untreated rooms.
   - **Echo Cancel** _(macOS)_: Reduces speaker bleed when not wearing headphones.
-- **Bluetooth & USB Mic Support**: Captures native hardware sample rates (e.g., 16 kHz / 24 kHz Bluetooth HFP such as DJI Mic 2 / AirPods) with high-quality resampling to 48 kHz and full multi-channel downmixing for stereo USB-C mics.
+- **Pro Mic, Bluetooth & USB Support**:
+  - **Native-Rate Bluetooth & USB Capture**: Captures 16/24 kHz Bluetooth HFP (DJI Mic 2, AirPods) with high-quality resampling to 48 kHz and multi-channel USB/XLR interfaces.
+  - **Per-Device Input Channel Picker & Input Gain (`-12` to `+24 dB`)**: Select `Mix All`, `Ch 1 (L)`, `Ch 2 (R)`, or `Ch N` on stereo/XLR mics, with full per-mic saved profiles.
+  - **Protect Bluetooth Audio**: Keeps AirPods and Bluetooth headphones in crisp stereo A2DP by preferring USB or built-in mics in Automatic mode.
 - **Smart Everyday UX (macOS)**:
   - **Auto-Wake & Auto-Sleep**: Sleeps at ~0% CPU when idle, wakes automatically when an app uses Muffle, and sleeps 2.5 s after the call ends.
   - **Auto-Follow System Devices**: Seamlessly follows AirPods, Bluetooth mics, and USB mics as you connect/disconnect them.
-  - **Test Mic (Hear Yourself)**: Live headphone monitor for instant A/B testing.
-  - **Global Shortcuts**: `⌘⇧N` (toggle noise cancellation) and `⌘⇧M` (start/stop mic).
+  - **Test Mic & 5-Second A/B Recorder**: Live headphone monitor plus an instant **Original ↔ Muffled** A/B playback tester.
+  - **Global Shortcuts**: `⌘⇧N` (toggle noise cancellation), `⌘⇧U` (quick mute with menu bar indicator), and `⌘⇧M` (start/stop mic).
   - **Launch at Login** (`SMAppService`) & one-click in-app driver updates.
 - **Windows App (`windows/`)**: Standalone pure-Rust WASAPI app sharing the same DeepFilterNet3 + Voice Studio DSP engine with automatic **VB-Cable** detection.
 

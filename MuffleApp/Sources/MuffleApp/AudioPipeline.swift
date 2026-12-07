@@ -47,9 +47,15 @@ private struct PipelineConfig {
     var noiseCancellationEnabled: Bool = true
     var attenuationLimitDB: Float = 100.0
     var vadGateEnabled: Bool = true
-    var vadThresholdDB: Float = -5.0
-    var agcEnabled: Bool = false
+    var vadThresholdDB: Float = -8.0
+    var agcEnabled: Bool = true
     var agcTargetDB: Float = -18.0
+    var deReverbEnabled: Bool = false
+    var isMuted: Bool = false
+    /// -1 = Mix All channels; 0..<8 = specific 0-based hardware channel.
+    var inputChannelIndex: Int = -1
+    /// Pre-denoiser digital input gain in dB (-12...+24).
+    var inputGainDB: Float = 0.0
 }
 
 final class AudioPipeline {
@@ -90,6 +96,8 @@ final class AudioPipeline {
 
     private let inputSemaphore = DispatchSemaphore(value: 0)
     private var workerThread: Thread?
+    private let roomDeReverb = RoomDeReverb()
+    weak var abRecorder: ABRecorder?
     private let isRunningLock = OSAllocatedUnfairLock(initialState: false)
     private let configLock = OSAllocatedUnfairLock(initialState: PipelineConfig())
     private let metricsLock = OSAllocatedUnfairLock(initialState: AudioMetrics())
@@ -116,6 +124,26 @@ final class AudioPipeline {
     var agcEnabled: Bool {
         get { configLock.withLock { $0.agcEnabled } }
         set { configLock.withLock { $0.agcEnabled = newValue } }
+    }
+
+    var deReverbEnabled: Bool {
+        get { configLock.withLock { $0.deReverbEnabled } }
+        set { configLock.withLock { $0.deReverbEnabled = newValue } }
+    }
+
+    var isMuted: Bool {
+        get { configLock.withLock { $0.isMuted } }
+        set { configLock.withLock { $0.isMuted = newValue } }
+    }
+
+    var inputChannelIndex: Int {
+        get { configLock.withLock { $0.inputChannelIndex } }
+        set { configLock.withLock { $0.inputChannelIndex = max(-1, min(Self.maxInputChannels - 1, newValue)) } }
+    }
+
+    var inputGainDB: Float {
+        get { configLock.withLock { $0.inputGainDB } }
+        set { configLock.withLock { $0.inputGainDB = max(-12.0, min(24.0, newValue)) } }
     }
 
     func currentMetrics() -> AudioMetrics {
@@ -160,7 +188,8 @@ final class AudioPipeline {
             throw AudioPipelineError.denoiserInitFailed
         }
         mf_df_set_vad_gate(df, cfg.vadGateEnabled, cfg.vadThresholdDB)
-        mf_df_set_agc(df, cfg.agcEnabled, cfg.agcTargetDB)
+        // Use Swift's distance-adaptive voice leveler post-denoiser instead of Rust's stricter AGC.
+        mf_df_set_agc(df, false, cfg.agcTargetDB)
         denoiser = df
         frameSize = Int(mf_df_frame_size(df))
 
@@ -521,15 +550,22 @@ final class AudioPipeline {
         if ch == 1 {
             _ = mf_ring_write(inRing, inputRawScratch, frames)
         } else {
-            // Downmix all hardware channels to mono so both TX1 (L) and TX2 (R) are preserved.
-            let invCh = 1.0 / Float(ch)
-            for f in 0..<frames {
-                var sum: Float = 0
-                let base = f * ch
-                for c in 0..<ch {
-                    sum += inputRawScratch[base + c]
+            let selectedChannel = configLock.withLock { $0.inputChannelIndex }
+            if selectedChannel >= 0 && selectedChannel < ch {
+                for f in 0..<frames {
+                    inputScratch[f] = inputRawScratch[f * ch + selectedChannel]
                 }
-                inputScratch[f] = sum * invCh
+            } else {
+                // Downmix all hardware channels to mono so both TX1 (L) and TX2 (R) are preserved.
+                let invCh = 1.0 / Float(ch)
+                for f in 0..<frames {
+                    var sum: Float = 0
+                    let base = f * ch
+                    for c in 0..<ch {
+                        sum += inputRawScratch[base + c]
+                    }
+                    inputScratch[f] = sum * invCh
+                }
             }
             _ = mf_ring_write(inRing, inputScratch, frames)
         }
@@ -589,7 +625,11 @@ final class AudioPipeline {
         let initCfg = configLock.withLock { $0 }
         var lastAtten: Float = initCfg.attenuationLimitDB
         var lastVad: Bool = initCfg.vadGateEnabled
-        var lastAgc: Bool = initCfg.agcEnabled
+        var lastDeReverb: Bool = initCfg.deReverbEnabled
+        var currentInputGainLinear: Float = powf(10.0, initCfg.inputGainDB / 20.0)
+        var levelerGain: Float = 1.0
+        var muteGain: Float = initCfg.isMuted ? 0.0 : 1.0
+        roomDeReverb.reset()
 
         var convCtx = InputConverterContext(
             ring: inRing,
@@ -648,9 +688,17 @@ final class AudioPipeline {
                     mf_df_set_vad_gate(df, cfg.vadGateEnabled, cfg.vadThresholdDB)
                     lastVad = cfg.vadGateEnabled
                 }
-                if cfg.agcEnabled != lastAgc {
-                    mf_df_set_agc(df, cfg.agcEnabled, cfg.agcTargetDB)
-                    lastAgc = cfg.agcEnabled
+
+                // 1. Pre-denoiser per-device Input Gain (-12..+24 dB) with smooth ramp & soft-clip safety
+                let targetInputGainLinear = powf(10.0, cfg.inputGainDB / 20.0)
+                if abs(currentInputGainLinear - 1.0) > 1e-4 || abs(targetInputGainLinear - 1.0) > 1e-4 {
+                    let invN = 1.0 / Float(n)
+                    let delta = targetInputGainLinear - currentInputGainLinear
+                    for i in 0..<n {
+                        let g = currentInputGainLinear + (Float(i) * invN) * delta
+                        inFrame[i] = Self.softLimit(inFrame[i] * g)
+                    }
+                    currentInputGainLinear = targetInputGainLinear
                 }
 
                 let inRMS = computeRMS(inFrame)
@@ -662,9 +710,68 @@ final class AudioPipeline {
                             mf_df_process(df, inBuf.baseAddress, outBuf.baseAddress)
                         }
                     }
+                    if cfg.deReverbEnabled {
+                        if !lastDeReverb {
+                            roomDeReverb.reset()
+                        }
+                        roomDeReverb.process(&outFrame)
+                    }
+                    lastDeReverb = cfg.deReverbEnabled
                 } else {
                     outFrame = inFrame
                     snr = 0
+                    lastDeReverb = false
+                }
+
+                // 2. Post-denoiser Distance-Adaptive Voice Leveler (keeps near & far mic volume steady)
+                let postRMS = computeRMS(outFrame)
+                let nextLevelerGain: Float
+                if cfg.agcEnabled {
+                    let speechActive = cfg.noiseCancellationEnabled
+                        ? (snr >= cfg.vadThresholdDB && postRMS >= 0.0008)
+                        : (postRMS >= 0.0025)
+                    if speechActive {
+                        let targetRMS: Float = 0.1259 // -18 dBFS
+                        let desired = min(11.22, max(0.178, targetRMS / postRMS)) // -15 dB .. +21 dB
+                        let coeff: Float = desired < levelerGain ? 0.25 : 0.12
+                        nextLevelerGain = levelerGain + coeff * (desired - levelerGain)
+                    } else {
+                        nextLevelerGain = levelerGain
+                    }
+                } else {
+                    nextLevelerGain = levelerGain + 0.2 * (1.0 - levelerGain)
+                }
+
+                if abs(levelerGain - 1.0) > 1e-4 || abs(nextLevelerGain - 1.0) > 1e-4 {
+                    let invN = 1.0 / Float(n)
+                    let delta = nextLevelerGain - levelerGain
+                    for i in 0..<n {
+                        let g = levelerGain + (Float(i) * invN) * delta
+                        outFrame[i] = Self.softLimit(outFrame[i] * g)
+                    }
+                } else if cfg.agcEnabled {
+                    for i in 0..<n {
+                        outFrame[i] = Self.softLimit(outFrame[i])
+                    }
+                }
+                levelerGain = nextLevelerGain
+
+                // 3. Optional 5-second Before / After A/B recorder tap (pre-mute)
+                abRecorder?.appendFrame(raw: inFrame, cleaned: outFrame)
+
+                // 4. Smooth 10 ms click-free Quick Mute fade
+                let targetMuteGain: Float = cfg.isMuted ? 0.0 : 1.0
+                if muteGain != targetMuteGain || targetMuteGain == 0.0 {
+                    if muteGain == 0.0 && targetMuteGain == 0.0 {
+                        for i in 0..<n { outFrame[i] = 0.0 }
+                    } else {
+                        let invN = 1.0 / Float(n)
+                        let delta = targetMuteGain - muteGain
+                        for i in 0..<n {
+                            outFrame[i] *= muteGain + (Float(i) * invN) * delta
+                        }
+                        muteGain = targetMuteGain
+                    }
                 }
 
                 let outRMS = computeRMS(outFrame)
@@ -727,6 +834,21 @@ final class AudioPipeline {
         var rms: Float = 0
         vDSP_rmsqv(samples, 1, &rms, vDSP_Length(samples.count))
         return rms
+    }
+
+    /// Transparent soft-knee peak limiter: linear below -1 dBFS (0.89125), smooth tanh ceiling at -0.3 dBFS.
+    @inline(__always)
+    private static func softLimit(_ sample: Float) -> Float {
+        let threshold: Float = 0.89125
+        let ceiling: Float = 0.96605
+        let headroom: Float = ceiling - threshold
+        let absS = abs(sample)
+        if absS <= threshold {
+            return sample
+        }
+        let excess = (absS - threshold) / headroom
+        let limited = threshold + headroom * tanhf(excess)
+        return sample < 0 ? -limited : limited
     }
 
     // MARK: - Active Device Health Listeners (Bluetooth / Sample-Rate Recovery)

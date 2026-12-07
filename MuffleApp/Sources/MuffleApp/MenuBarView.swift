@@ -17,14 +17,25 @@ struct MenuBarView: View {
             }
 
             if let err = vm.errorMessage {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .foregroundStyle(MuffleTheme.brandRed)
-                        .font(.caption)
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(MuffleTheme.brandRed)
-                        .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .foregroundStyle(MuffleTheme.brandRed)
+                            .font(.caption)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(MuffleTheme.brandRed)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !vm.micPermissionGranted {
+                        Button(action: { vm.openMicrophonePrivacySettings() }) {
+                            Label("Open Microphone Settings", systemImage: "gearshape.fill")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .tint(MuffleTheme.brandRed)
+                    }
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -77,14 +88,26 @@ struct MenuBarView: View {
             Spacer()
 
             if vm.selectedTab == .microphone {
-                Button(action: { vm.toggleManualMic() }) {
-                    Text(vm.isMicRunning ? "Stop" : "Start")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(minWidth: 56)
+                HStack(spacing: 6) {
+                    Button(action: { vm.isMicMuted.toggle() }) {
+                        Image(systemName: vm.isMicMuted ? "mic.slash.fill" : "mic.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 24, height: 18)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .tint(vm.isMicMuted ? MuffleTheme.brandRed : MuffleTheme.brandInk)
+                    .help(vm.isMicMuted ? "Unmute Mic (⌘⇧U)" : "Mute Mic (⌘⇧U)")
+
+                    Button(action: { vm.toggleManualMic() }) {
+                        Text(vm.isMicRunning ? "Stop" : "Start")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(minWidth: 52)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+                    .tint(vm.isMicRunning ? MuffleTheme.brandRed : MuffleTheme.brandBlue)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
-                .tint(vm.isMicRunning ? MuffleTheme.brandRed : MuffleTheme.brandBlue)
             } else {
                 Button(action: { vm.toggleManualSpeaker() }) {
                     Text(vm.isSpkRunning ? "Stop" : "Start")
@@ -209,10 +232,15 @@ struct MenuBarView: View {
                         }
                     }
 
-                    HStack(spacing: 6) {
-                        dspChip(title: "Smart Gate", icon: "waveform.path.ecg", isOn: $vm.isVadGateEnabled)
-                        dspChip(title: "Voice Boost", icon: "dial.high", isOn: $vm.isAgcEnabled)
-                        dspChip(title: "Echo Cancel", icon: "ear.and.waveform", isOn: $vm.isEchoCancellationEnabled)
+                    VStack(spacing: 6) {
+                        HStack(spacing: 6) {
+                            dspChip(title: "Smart Gate", icon: "waveform.path.ecg", isOn: $vm.isVadGateEnabled)
+                            dspChip(title: "Voice Boost", icon: "dial.high", isOn: $vm.isAgcEnabled)
+                        }
+                        HStack(spacing: 6) {
+                            dspChip(title: "De-Reverb", icon: "building.2", isOn: $vm.isDeReverbEnabled)
+                            dspChip(title: "Echo Cancel", icon: "ear.and.waveform", isOn: $vm.isEchoCancellationEnabled)
+                        }
                     }
                 }
                 .disabled(!vm.isMicNoiseCancellationEnabled)
@@ -269,10 +297,20 @@ struct MenuBarView: View {
                         .foregroundStyle(MuffleTheme.mutedInk)
                     Spacer()
                     if vm.inputPickerSelection == MuffleViewModel.automaticDeviceTag {
-                        Text(vm.activeInputDeviceName)
-                            .font(.caption2)
-                            .foregroundStyle(MuffleTheme.brandBlue)
-                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            if vm.deviceManager.isProtectingBluetoothOutput {
+                                Text("BT Protected")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .foregroundStyle(MuffleTheme.brandBlue)
+                                    .background(MuffleTheme.brandBlue.opacity(0.12), in: Capsule())
+                            }
+                            Text(vm.activeInputDeviceName)
+                                .font(.caption2)
+                                .foregroundStyle(MuffleTheme.brandBlue)
+                                .lineLimit(1)
+                        }
                     }
                 }
                 Picker("Microphone", selection: $vm.inputPickerSelection) {
@@ -283,29 +321,164 @@ struct MenuBarView: View {
                     }
                 }
                 .labelsHidden()
+
+                if vm.activeInputChannelCount > 1 {
+                    HStack(spacing: 6) {
+                        Text("Channel")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(MuffleTheme.mutedInk)
+                        Spacer()
+                        if vm.isEchoCancellationEnabled {
+                            Text("Mono via Echo Cancel")
+                                .font(.caption2)
+                                .foregroundStyle(MuffleTheme.mutedInk)
+                        } else if vm.activeInputChannelCount == 2 {
+                            HStack(spacing: 3) {
+                                channelPill(label: "Mix All", index: -1)
+                                channelPill(label: "Ch 1 (L)", index: 0)
+                                channelPill(label: "Ch 2 (R)", index: 1)
+                            }
+                        } else {
+                            Picker("Channel", selection: $vm.selectedInputChannel) {
+                                Text("Mix All").tag(-1)
+                                ForEach(0..<vm.activeInputChannelCount, id: \.self) { idx in
+                                    Text("Ch \(idx + 1)").tag(idx)
+                                }
+                            }
+                            .labelsHidden()
+                            .controlSize(.small)
+                            .frame(maxWidth: 110)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text("Input Gain")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(MuffleTheme.mutedInk)
+                        Spacer()
+                        Button(action: { vm.micInputGainDB = 0.0 }) {
+                            let rounded = Int(vm.micInputGainDB.rounded())
+                            Text(rounded > 0 ? "+\(rounded) dB" : "\(rounded) dB")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(rounded == 0 ? MuffleTheme.mutedInk : MuffleTheme.brandBlue)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to reset gain to 0 dB")
+                    }
+                    Slider(value: $vm.micInputGainDB, in: -12...24, step: 1)
+                        .controlSize(.small)
+                }
+                .padding(.top, 2)
             }
 
             if vm.hasMuffleMicDriver {
-                HStack {
-                    Button(action: { vm.toggleMicMonitor() }) {
-                        Label(
-                            vm.isMonitoringMic ? "Stop Mic Test" : "Test Mic (Hear Yourself)",
-                            systemImage: vm.isMonitoringMic ? "headphones.circle.fill" : "headphones"
-                        )
-                        .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(vm.isMonitoringMic ? MuffleTheme.brandBlue : MuffleTheme.brandInk)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Button(action: { vm.toggleMicMonitor() }) {
+                            Label(
+                                vm.isMonitoringMic ? "Stop Test" : "Test Mic",
+                                systemImage: vm.isMonitoringMic ? "headphones.circle.fill" : "headphones"
+                            )
+                            .font(.caption.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(vm.isMonitoringMic ? MuffleTheme.brandBlue : MuffleTheme.brandInk)
 
-                    Spacer()
-                    if vm.isMonitoringMic {
-                        Text("Use headphones")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(MuffleTheme.brandAmber)
+                        Button(action: { vm.toggleABRecording() }) {
+                            Label(
+                                vm.abState == .recording
+                                    ? String(format: "Stop (%.1fs)", max(0, 5.0 * (1.0 - vm.abRecordingProgress)))
+                                    : "A/B Test (5s)",
+                                systemImage: vm.abState == .recording ? "stop.circle.fill" : "record.circle"
+                            )
+                            .font(.caption.weight(.medium).monospacedDigit())
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(vm.abState == .recording ? MuffleTheme.brandRed : MuffleTheme.brandInk)
+                    }
+
+                    if vm.abState == .recording {
+                        ProgressView(value: vm.abRecordingProgress)
+                            .tint(MuffleTheme.brandRed)
+                    } else if vm.abState == .ready || vm.abState == .playing {
+                        HStack(spacing: 6) {
+                            Button(action: { vm.toggleABPlayback() }) {
+                                Image(systemName: vm.abState == .playing ? "stop.fill" : "play.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .frame(width: 22, height: 18)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .tint(MuffleTheme.brandBlue)
+
+                            HStack(spacing: 3) {
+                                abModePill(title: "Original", isCleaned: false)
+                                abModePill(title: "Muffled", isCleaned: true)
+                            }
+                            .padding(2)
+                            .background(MuffleTheme.brandInk.opacity(0.06), in: Capsule())
+
+                            Spacer()
+
+                            Button(action: { vm.clearABRecording() }) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(MuffleTheme.mutedInk)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Clear A/B clip")
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            MuffleTheme.surfaceCard,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(MuffleTheme.brandInk.opacity(0.08), lineWidth: 1)
+                        )
                     }
                 }
             }
         }
+    }
+
+    private func abModePill(title: String, isCleaned: Bool) -> some View {
+        let active = (vm.abPlayCleaned == isCleaned)
+        return Button(action: { vm.abPlayCleaned = isCleaned }) {
+            Text(title)
+                .font(.system(size: 10, weight: .semibold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .foregroundStyle(active ? Color.white : MuffleTheme.mutedInk)
+                .background(
+                    active ? (isCleaned ? MuffleTheme.brandBlue : MuffleTheme.brandAmber) : Color.clear,
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func channelPill(label: String, index: Int) -> some View {
+        let active = (vm.selectedInputChannel == index)
+        return Button(action: { vm.selectedInputChannel = index }) {
+            Text(label)
+                .font(.system(size: 10, weight: .semibold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .foregroundStyle(active ? Color.white : MuffleTheme.mutedInk)
+                .background(
+                    active ? MuffleTheme.brandBlue : MuffleTheme.brandInk.opacity(0.06),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
     }
 
     private func dspChip(title: String, icon: String, isOn: Binding<Bool>) -> some View {
@@ -375,6 +548,13 @@ struct MenuBarView: View {
                     }
                     Slider(value: $vm.spkSuppressionStrengthDB, in: 6...100)
                         .disabled(!vm.isSpkNoiseCancellationEnabled)
+                }
+
+                Divider()
+                    .opacity(0.4)
+
+                HStack {
+                    dspChip(title: "Voice Boost (Level Callers)", icon: "dial.high", isOn: $vm.isSpkAgcEnabled)
                 }
             }
             .padding(12)
@@ -525,6 +705,18 @@ struct MenuBarView: View {
             }
 
             HStack {
+                Text("Protect Bluetooth Audio")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(MuffleTheme.brandInk)
+                Spacer()
+                Toggle("", isOn: $vm.protectBluetoothAudio)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+            }
+            .help("Keeps AirPods and Bluetooth headphones in crisp stereo A2DP by preferring USB or built-in mic in Automatic mode.")
+
+            HStack {
                 Text("Launch at Login")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(MuffleTheme.brandInk)
@@ -549,7 +741,7 @@ struct MenuBarView: View {
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(MuffleTheme.mutedInk)
                 Spacer()
-                Text("⌘⇧N Denoise · ⌘⇧M Start/Stop")
+                Text("⌘⇧N Denoise · ⌘⇧U Mute · ⌘⇧M Start")
                     .font(.caption2.monospaced())
                     .foregroundStyle(MuffleTheme.mutedInk)
             }
@@ -589,6 +781,9 @@ struct MenuBarView: View {
     }
 
     private var headerDotColor: Color {
+        if vm.selectedTab == .microphone && vm.isMicMuted {
+            return MuffleTheme.brandRed
+        }
         let mode = vm.selectedTab == .microphone ? vm.micRunMode : vm.spkRunMode
         let ncEnabled = vm.selectedTab == .microphone ? vm.isMicNoiseCancellationEnabled : vm.isSpkNoiseCancellationEnabled
         switch mode {
@@ -600,6 +795,9 @@ struct MenuBarView: View {
     }
 
     private var overallStatusColor: Color {
+        if vm.selectedTab == .microphone && vm.isMicMuted {
+            return MuffleTheme.brandRed
+        }
         let mode = vm.selectedTab == .microphone ? vm.micRunMode : vm.spkRunMode
         let ncEnabled = vm.selectedTab == .microphone ? vm.isMicNoiseCancellationEnabled : vm.isSpkNoiseCancellationEnabled
         switch mode {
@@ -610,6 +808,9 @@ struct MenuBarView: View {
     }
 
     private var overallStatusText: String {
+        if vm.selectedTab == .microphone && vm.isMicMuted {
+            return "Muted (⌘⇧U)"
+        }
         let mode = vm.selectedTab == .microphone ? vm.micRunMode : vm.spkRunMode
         let ncEnabled = vm.selectedTab == .microphone ? vm.isMicNoiseCancellationEnabled : vm.isSpkNoiseCancellationEnabled
         switch mode {

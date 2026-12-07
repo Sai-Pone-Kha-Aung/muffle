@@ -8,6 +8,7 @@ import os
 private struct SpeakerPipelineConfig {
     var noiseCancellationEnabled: Bool = true
     var attenuationLimitDB: Float = 100.0
+    var agcEnabled: Bool = false
 }
 
 /// Real-time incoming speaker denoising pipeline:
@@ -46,6 +47,11 @@ final class SpeakerPipeline {
     var attenuationLimitDB: Float {
         get { configLock.withLock { $0.attenuationLimitDB } }
         set { configLock.withLock { $0.attenuationLimitDB = max(0, min(100, newValue)) } }
+    }
+
+    var agcEnabled: Bool {
+        get { configLock.withLock { $0.agcEnabled } }
+        set { configLock.withLock { $0.agcEnabled = newValue } }
     }
 
     func currentMetrics() -> AudioMetrics {
@@ -258,6 +264,7 @@ final class SpeakerPipeline {
         var inFrame = [Float](repeating: 0, count: n)
         var outFrame = [Float](repeating: 0, count: n)
         var lastAtten: Float = attenuationLimitDB
+        var levelerGain: Float = 1.0
 
         while isRunning {
             if mf_shm_spk_available_read(shm) < n {
@@ -298,6 +305,39 @@ final class SpeakerPipeline {
                     snr = 0
                 }
 
+                // Optional Speaker Voice Boost: evens out quiet vs. loud callers without clipping
+                let postRMS = computeRMS(outFrame)
+                let nextLevelerGain: Float
+                if cfg.agcEnabled {
+                    let speechActive = cfg.noiseCancellationEnabled
+                        ? (snr >= -6.0 && postRMS >= 0.0012)
+                        : (postRMS >= 0.003)
+                    if speechActive {
+                        let targetRMS: Float = 0.1259 // -18 dBFS
+                        let desired = min(5.62, max(0.25, targetRMS / postRMS)) // -12 dB .. +15 dB
+                        let coeff: Float = desired < levelerGain ? 0.25 : 0.10
+                        nextLevelerGain = levelerGain + coeff * (desired - levelerGain)
+                    } else {
+                        nextLevelerGain = levelerGain
+                    }
+                } else {
+                    nextLevelerGain = levelerGain + 0.2 * (1.0 - levelerGain)
+                }
+
+                if abs(levelerGain - 1.0) > 1e-4 || abs(nextLevelerGain - 1.0) > 1e-4 {
+                    let invN = 1.0 / Float(n)
+                    let delta = nextLevelerGain - levelerGain
+                    for i in 0..<n {
+                        let g = levelerGain + (Float(i) * invN) * delta
+                        outFrame[i] = Self.softLimit(outFrame[i] * g)
+                    }
+                } else if cfg.agcEnabled {
+                    for i in 0..<n {
+                        outFrame[i] = Self.softLimit(outFrame[i])
+                    }
+                }
+                levelerGain = nextLevelerGain
+
                 let outRMS = computeRMS(outFrame)
 
                 let maxQueued = n * 6
@@ -337,6 +377,18 @@ final class SpeakerPipeline {
         var rms: Float = 0
         vDSP_rmsqv(samples, 1, &rms, vDSP_Length(samples.count))
         return rms
+    }
+
+    @inline(__always)
+    private static func softLimit(_ sample: Float) -> Float {
+        let threshold: Float = 0.89125
+        let ceiling: Float = 0.96605
+        let headroom: Float = ceiling - threshold
+        let absS = abs(sample)
+        if absS <= threshold { return sample }
+        let excess = (absS - threshold) / headroom
+        let limited = threshold + headroom * tanhf(excess)
+        return sample < 0 ? -limited : limited
     }
 }
 

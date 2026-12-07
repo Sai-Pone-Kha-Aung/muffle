@@ -134,7 +134,7 @@ struct MuffleLogoMark: View {
 
 /// Renders a crisp Retina NSImage of the Muffle vector logo for the macOS menu bar.
 enum MuffleMenuBarIcon {
-    static func makeImage(isActive: Bool, isDenoising: Bool) -> NSImage {
+    static func makeImage(isActive: Bool, isDenoising: Bool, isMuted: Bool = false) -> NSImage {
         let ptHeight: CGFloat = 13.0
         let ptWidth: CGFloat = (ptHeight * (MuffleVectorPaths.viewBoxWidth / MuffleVectorPaths.viewBoxHeight)).rounded()
         let scale: CGFloat = 2.0
@@ -165,7 +165,7 @@ enum MuffleMenuBarIcon {
         let mPath = MuffleVectorPaths.monogramCGPath(in: rect)
         let dotPath = MuffleVectorPaths.dotCGPath(in: rect)
 
-        if !isActive {
+        if !isActive && !isMuted {
             // Template monochrome icon: macOS automatically adapts to light/dark menu bar
             ctx.addPath(mPath)
             ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
@@ -175,14 +175,20 @@ enum MuffleMenuBarIcon {
             ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.6))
             ctx.fillPath()
         } else {
-            // Active state: crisp monogram + glowing Muffle Blue (#027CFE) or Amber dot
+            // Active or Muted state: crisp monogram + Blue (denoising), Amber (bypass), or Red (muted) dot
             let isDarkBar = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let mAlpha: CGFloat = isMuted ? 0.55 : 1.0
             let mColor = isDarkBar
-                ? CGColor(red: 1, green: 1, blue: 1, alpha: 1)
-                : CGColor(red: 10.0 / 255.0, green: 17.0 / 255.0, blue: 29.0 / 255.0, alpha: 1)
-            let dotColor = isDenoising
-                ? CGColor(red: 2.0 / 255.0, green: 124.0 / 255.0, blue: 254.0 / 255.0, alpha: 1)
-                : CGColor(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 1)
+                ? CGColor(red: 1, green: 1, blue: 1, alpha: mAlpha)
+                : CGColor(red: 10.0 / 255.0, green: 17.0 / 255.0, blue: 29.0 / 255.0, alpha: mAlpha)
+            let dotColor: CGColor
+            if isMuted {
+                dotColor = CGColor(red: 239.0 / 255.0, green: 68.0 / 255.0, blue: 68.0 / 255.0, alpha: 1)
+            } else if isDenoising {
+                dotColor = CGColor(red: 2.0 / 255.0, green: 124.0 / 255.0, blue: 254.0 / 255.0, alpha: 1)
+            } else {
+                dotColor = CGColor(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 1)
+            }
 
             ctx.addPath(mPath)
             ctx.setFillColor(mColor)
@@ -191,6 +197,15 @@ enum MuffleMenuBarIcon {
             ctx.addPath(dotPath)
             ctx.setFillColor(dotColor)
             ctx.fillPath()
+
+            if isMuted {
+                ctx.setStrokeColor(CGColor(red: 239.0 / 255.0, green: 68.0 / 255.0, blue: 68.0 / 255.0, alpha: 1))
+                ctx.setLineWidth(1.8)
+                ctx.setLineCap(.round)
+                ctx.move(to: CGPoint(x: 2.0, y: ptHeight - 1.5))
+                ctx.addLine(to: CGPoint(x: ptWidth - 2.0, y: 1.5))
+                ctx.strokePath()
+            }
         }
 
         let image = NSImage(size: NSSize(width: ptWidth, height: ptHeight))
@@ -199,7 +214,7 @@ enum MuffleMenuBarIcon {
             rep.size = NSSize(width: ptWidth, height: ptHeight)
             image.addRepresentation(rep)
         }
-        image.isTemplate = !isActive
+        image.isTemplate = (!isActive && !isMuted)
         return image
     }
 }
