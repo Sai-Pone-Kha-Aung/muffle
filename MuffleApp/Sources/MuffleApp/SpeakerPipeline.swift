@@ -266,7 +266,9 @@ final class SpeakerPipeline {
         let n = frameSize
         var inFrame = [Float](repeating: 0, count: n)
         var outFrame = [Float](repeating: 0, count: n)
+        var driftFrame = [Float](repeating: 0, count: n + 1)
         var lastAtten: Float = attenuationLimitDB
+        var speechLoudnessRMS: Float = 0.1259
         var levelerGain: Float = 1.0
 
         while isRunning {
@@ -308,23 +310,34 @@ final class SpeakerPipeline {
                     snr = 0
                 }
 
-                // Optional Speaker Voice Boost: evens out quiet vs. loud callers without clipping
+                // Optional Speaker Voice Boost: smooth ~350 ms loudness + ±2.5 dB deadband (zero pumping)
                 let postRMS = computeRMS(outFrame)
                 let nextLevelerGain: Float
                 if cfg.agcEnabled {
                     let speechActive = cfg.noiseCancellationEnabled
-                        ? (snr >= -6.0 && postRMS >= 0.0012)
-                        : (postRMS >= 0.003)
+                        ? (snr >= -4.0 && postRMS >= 0.004)
+                        : (postRMS >= 0.006)
                     if speechActive {
+                        let envCoeff: Float = postRMS > speechLoudnessRMS ? 0.06 : 0.025
+                        speechLoudnessRMS += envCoeff * (postRMS - speechLoudnessRMS)
+
                         let targetRMS: Float = 0.1259 // -18 dBFS
-                        let desired = min(5.62, max(0.25, targetRMS / postRMS)) // -12 dB .. +15 dB
-                        let coeff: Float = desired < levelerGain ? 0.25 : 0.10
-                        nextLevelerGain = levelerGain + coeff * (desired - levelerGain)
+                        let deadbandLow: Float = targetRMS * 0.75
+                        let deadbandHigh: Float = targetRMS * 1.33
+
+                        if speechLoudnessRMS < deadbandLow || speechLoudnessRMS > deadbandHigh {
+                            let desired = min(5.62, max(0.355, targetRMS / max(0.004, speechLoudnessRMS)))
+                            let coeff: Float = desired < levelerGain ? 0.04 : 0.015
+                            nextLevelerGain = levelerGain + coeff * (desired - levelerGain)
+                        } else {
+                            nextLevelerGain = levelerGain
+                        }
                     } else {
                         nextLevelerGain = levelerGain
                     }
                 } else {
-                    nextLevelerGain = levelerGain + 0.2 * (1.0 - levelerGain)
+                    speechLoudnessRMS = 0.1259
+                    nextLevelerGain = levelerGain + 0.12 * (1.0 - levelerGain)
                 }
 
                 if abs(levelerGain - 1.0) > 1e-4 || abs(nextLevelerGain - 1.0) > 1e-4 {
@@ -344,15 +357,29 @@ final class SpeakerPipeline {
                 let outRMS = computeRMS(outFrame)
                 referenceAEC?.pushReferenceFrame(outFrame)
 
-                let maxQueued = n * 6
-                let targetQueued = n * 2
+                // Race-free SPSC write with micro clock-drift compensation (never mutates consumer read_idx)
                 let outQueued = mf_ring_available_read(outRing)
-                if outQueued > maxQueued {
-                    _ = mf_ring_discard(outRing, outQueued - targetQueued)
-                }
-
-                _ = outFrame.withUnsafeBufferPointer { buf in
-                    mf_ring_write(outRing, buf.baseAddress, n)
+                if outQueued <= n * 10 {
+                    let writeLen: Int
+                    if outQueued < n * 2 && n >= 2 {
+                        let mid = n / 2
+                        for i in 0..<mid { driftFrame[i] = outFrame[i] }
+                        driftFrame[mid] = 0.5 * (outFrame[mid - 1] + outFrame[mid])
+                        for i in mid..<n { driftFrame[i + 1] = outFrame[i] }
+                        writeLen = n + 1
+                    } else if outQueued > n * 5 && n >= 3 {
+                        let mid = n / 2
+                        for i in 0..<mid { driftFrame[i] = outFrame[i] }
+                        driftFrame[mid] = 0.5 * (outFrame[mid] + outFrame[mid + 1])
+                        for i in (mid + 2)..<n { driftFrame[i - 1] = outFrame[i] }
+                        writeLen = n - 1
+                    } else {
+                        for i in 0..<n { driftFrame[i] = outFrame[i] }
+                        writeLen = n
+                    }
+                    _ = driftFrame.withUnsafeBufferPointer { buf in
+                        mf_ring_write(outRing, buf.baseAddress, writeLen)
+                    }
                 }
 
                 let totalBuffered = mf_shm_spk_available_read(shm) + mf_ring_available_read(outRing)

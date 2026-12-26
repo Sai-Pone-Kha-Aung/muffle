@@ -232,6 +232,11 @@ final class AudioPipeline {
             case let .sharedMemory(shm):
                 sharedMemory = shm
                 mf_shm_reset_ring(shm)
+                // Pre-fill 20 ms (2 frames) jitter cushion so OBS/Zoom 1024-frame bursts never underrun
+                let prefill = [Float](repeating: 0, count: frameSize * 2)
+                _ = prefill.withUnsafeBufferPointer { buf in
+                    mf_shm_write(shm, buf.baseAddress, prefill.count)
+                }
                 mf_shm_update_heartbeat(shm, mf_shm_now_ns())
                 mf_shm_set_app_active(shm, true)
 
@@ -649,11 +654,13 @@ final class AudioPipeline {
         let targetInputBacklog = minInputNeeded * 2
         var inFrame = [Float](repeating: 0, count: n)
         var outFrame = [Float](repeating: 0, count: n)
+        var driftFrame = [Float](repeating: 0, count: n + 1)
         let initCfg = configLock.withLock { $0 }
         var lastAtten: Float = initCfg.attenuationLimitDB
         var lastVad: Bool = initCfg.vadGateEnabled
         var lastDeReverb: Bool = initCfg.deReverbEnabled
         var currentInputGainLinear: Float = powf(10.0, initCfg.inputGainDB / 20.0)
+        var speechLoudnessRMS: Float = 0.1259 // Smoothed ~350 ms speech loudness tracker (-18 dBFS)
         var levelerGain: Float = 1.0
         var muteGain: Float = initCfg.isMuted ? 0.0 : 1.0
         hpf80.reset()
@@ -778,23 +785,37 @@ final class AudioPipeline {
                     lastDeReverb = false
                 }
 
-                // 2. Post-denoiser Distance-Adaptive Voice Leveler (keeps near & far mic volume steady)
+                // 2. Post-denoiser Broadcast Voice Leveler (smoothed ~350 ms loudness + deadband,
+                //    zero syllable-to-syllable volume pumping while still compensating near vs. far mic distance)
                 let postRMS = computeRMS(outFrame)
                 let nextLevelerGain: Float
                 if cfg.agcEnabled {
                     let speechActive = cfg.noiseCancellationEnabled
-                        ? (snr >= cfg.vadThresholdDB && postRMS >= 0.0008)
-                        : (postRMS >= 0.0025)
+                        ? (snr >= -4.0 && postRMS >= 0.004)
+                        : (postRMS >= 0.006)
                     if speechActive {
+                        // Track long-term speech loudness over ~350 ms (not single 10 ms syllables)
+                        let envCoeff: Float = postRMS > speechLoudnessRMS ? 0.06 : 0.025
+                        speechLoudnessRMS += envCoeff * (postRMS - speechLoudnessRMS)
+
                         let targetRMS: Float = 0.1259 // -18 dBFS
-                        let desired = min(11.22, max(0.178, targetRMS / postRMS)) // -15 dB .. +21 dB
-                        let coeff: Float = desired < levelerGain ? 0.25 : 0.12
-                        nextLevelerGain = levelerGain + coeff * (desired - levelerGain)
+                        let deadbandLow: Float = targetRMS * 0.75  // -2.5 dB
+                        let deadbandHigh: Float = targetRMS * 1.33 // +2.5 dB
+
+                        if speechLoudnessRMS < deadbandLow || speechLoudnessRMS > deadbandHigh {
+                            let desired = min(5.62, max(0.355, targetRMS / max(0.004, speechLoudnessRMS))) // -9 dB .. +15 dB
+                            let coeff: Float = desired < levelerGain ? 0.04 : 0.015 // ~250 ms down, ~650 ms up
+                            nextLevelerGain = levelerGain + coeff * (desired - levelerGain)
+                        } else {
+                            // Inside ±2.5 dB sweet spot: keep gain rock-steady
+                            nextLevelerGain = levelerGain
+                        }
                     } else {
                         nextLevelerGain = levelerGain
                     }
                 } else {
-                    nextLevelerGain = levelerGain + 0.2 * (1.0 - levelerGain)
+                    speechLoudnessRMS = 0.1259
+                    nextLevelerGain = levelerGain + 0.12 * (1.0 - levelerGain)
                 }
 
                 if abs(levelerGain - 1.0) > 1e-4 || abs(nextLevelerGain - 1.0) > 1e-4 {
@@ -834,30 +855,41 @@ final class AudioPipeline {
                 var outBufferedSamples = 0
 
                 if let shm = shm {
-                    let maxQueued = n * 4 // 40 ms cap
-                    let targetQueued = n * 2 // 20 ms target
+                    // 100% race-free SPSC producer with micro clock-drift compensation (479/480/481 samples):
+                    // Never mutates consumer's read_idx (no mf_shm_discard race with Muffle.driver),
+                    // and smoothly absorbs USB/Bluetooth crystal clock drift without clicks or OBS underruns.
                     let queued = mf_shm_available_read(shm)
-                    if queued > maxQueued {
-                        _ = mf_shm_discard(shm, queued - targetQueued)
-                    }
-
-                    _ = outFrame.withUnsafeBufferPointer { buf in
-                        mf_shm_write(shm, buf.baseAddress, n)
+                    let clientActive = mf_shm_get_client_active(shm) > 0
+                    if queued <= n * 12 { // <= 120 ms (skip writing only if no client is draining)
+                        let writeLen = Self.driftAdjustedFrame(
+                            src: outFrame,
+                            dst: &driftFrame,
+                            queued: queued,
+                            lowWater: clientActive ? (n * 3) : 0,   // < 30 ms -> +1 sample (0.02 ms)
+                            highWater: n * 6                         // > 60 ms -> -1 sample (0.02 ms)
+                        )
+                        _ = driftFrame.withUnsafeBufferPointer { buf in
+                            mf_shm_write(shm, buf.baseAddress, writeLen)
+                        }
                     }
                     mf_shm_update_heartbeat(shm, mf_shm_now_ns())
                     outBufferedSamples += mf_shm_available_read(shm)
                 }
 
                 if let outRing = outRing {
-                    let maxQueued = n * 6 // 60 ms cap
-                    let targetQueued = n * 2 // 20 ms target
+                    // Race-free SPSC write with micro clock-drift compensation for Test Mic / fallback output
                     let queued = mf_ring_available_read(outRing)
-                    if queued > maxQueued {
-                        _ = mf_ring_discard(outRing, queued - targetQueued)
-                    }
-
-                    _ = outFrame.withUnsafeBufferPointer { buf in
-                        mf_ring_write(outRing, buf.baseAddress, n)
+                    if queued <= n * 10 {
+                        let writeLen = Self.driftAdjustedFrame(
+                            src: outFrame,
+                            dst: &driftFrame,
+                            queued: queued,
+                            lowWater: n * 2,  // < 20 ms -> +1 sample
+                            highWater: n * 5  // > 50 ms -> -1 sample
+                        )
+                        _ = driftFrame.withUnsafeBufferPointer { buf in
+                            mf_ring_write(outRing, buf.baseAddress, writeLen)
+                        }
                     }
                     if shm == nil {
                         outBufferedSamples += mf_ring_available_read(outRing)
@@ -882,6 +914,36 @@ final class AudioPipeline {
                     m.latencyMs = latencyMs
                 }
             }
+        }
+    }
+
+    /// Produces a 479-, 480-, or 481-sample frame to smoothly absorb clock drift between
+    /// any physical mic (USB/Bluetooth/XLR) and the macOS virtual driver host clock (~0.02 ms/frame).
+    private static func driftAdjustedFrame(
+        src: [Float],
+        dst: inout [Float],
+        queued: Int,
+        lowWater: Int,
+        highWater: Int
+    ) -> Int {
+        let n = src.count
+        if lowWater > 0 && queued < lowWater && n >= 2 {
+            // Insert 1 linearly interpolated sample at the midpoint (+1 sample = +0.02 ms)
+            let mid = n / 2
+            for i in 0..<mid { dst[i] = src[i] }
+            dst[mid] = 0.5 * (src[mid - 1] + src[mid])
+            for i in mid..<n { dst[i + 1] = src[i] }
+            return n + 1
+        } else if queued > highWater && n >= 3 {
+            // Blend 2 midpoint samples into 1 (-1 sample = -0.02 ms)
+            let mid = n / 2
+            for i in 0..<mid { dst[i] = src[i] }
+            dst[mid] = 0.5 * (src[mid] + src[mid + 1])
+            for i in (mid + 2)..<n { dst[i - 1] = src[i] }
+            return n - 1
+        } else {
+            for i in 0..<n { dst[i] = src[i] }
+            return n
         }
     }
 
